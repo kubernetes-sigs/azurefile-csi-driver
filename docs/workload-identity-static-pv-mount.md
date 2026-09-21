@@ -13,6 +13,15 @@
   > Mounting with workload identity token only is supported from **v1.35.0**.
 - **One identity per node and storage account in token-only SMB mounts.** This applies only when mounting with **workload identity token only** (`mountWithWorkloadIdentityToken: "true"`), which authenticates via Kerberos/SMB OAuth. The default flow gets the storage account key using federated identity credentials, and then uses key-based SMB (unaffected). For token-only mounts, the Kerberos credentials used to authenticate to a storage account are cached per node in a single node-level credential cache that can hold only one identity per storage account at a time. A given node can therefore use only **one** identity to mount SMB file shares from a particular storage account with a workload identity token. Every token-only share mounted from that storage account on the same node must use the **same** identity. Different nodes may use different identities, and one identity may mount shares from multiple storage accounts. See [Troubleshooting](#troubleshooting) if two identities for the same storage account land on the same node.
 
+## Credential cleanup
+
+On Linux, pod unpublish and volume unstage attempt to clear the Kerberos credential
+cache after unmounting, but retain credentials while another Kerberos mount uses
+the same storage server. Cleanup is best-effort: failures are logged without
+failing teardown. If the mount is already gone, its server cannot be discovered
+and credential cleanup is skipped. Per-volume workload identity token files
+remain subject to cleanup during volume unstage.
+
 ## Prerequisites
 
 ### 1. Create an AKS cluster with OIDC issuer enabled
