@@ -201,6 +201,8 @@ var _ = ginkgo.Describe("Dynamic Provisioning", func() {
 			StorageClassParameters: map[string]string{
 				"skuName": "Premium_LRS",
 				"tags":    tags,
+				// auth fixture accounts also match the other parameters
+				"matchTags": "true",
 				// make sure this is the first test case due to storeAccountKey is set as false
 				"storeAccountKey":        "false",
 				"getLatestAccountKey":    "true",
