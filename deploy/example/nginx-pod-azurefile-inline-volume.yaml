@@ -21,6 +21,7 @@ spec:
     - name: persistent-storage
       csi:
         driver: file.csi.azure.com
+        # Inline volume attribute keys and mount option names must be ASCII.
         volumeAttributes:
           shareName: EXISTING_SHARE_NAME  # required
           secretName: azure-secret  # required
