@@ -1451,7 +1451,11 @@ func (d *Driver) GetStorageAccesskey(ctx context.Context, accountOptions *storag
 
 // accountKeyCacheKey scopes ARM credentials to the storage resource and key
 // selection policy within a driver instance. It must not be used for Secret credentials.
-func accountKeyCacheKey(subsID, account, resourceGroup string, getLatestAccountKey bool) string {
+// An omitted subscription resolves to the driver's configured subscription.
+func (d *Driver) accountKeyCacheKey(subsID, account, resourceGroup string, getLatestAccountKey bool) string {
+	if subsID == "" {
+		subsID = d.cloud.SubscriptionID
+	}
 	return fmt.Sprintf("%q/%q/%q/%t",
 		strings.ToLower(subsID), strings.ToLower(resourceGroup), strings.ToLower(account), getLatestAccountKey)
 }
@@ -1462,7 +1466,7 @@ func (d *Driver) GetStorageAccesskeyWithSubsID(ctx context.Context, subsID, acco
 	if d.cloud == nil || d.cloud.ComputeClientFactory == nil {
 		return "", fmt.Errorf("could not get account key: cloud or ComputeClientFactory is nil")
 	}
-	cacheKey := accountKeyCacheKey(subsID, account, resourceGroup, getLatestAccountKey)
+	cacheKey := d.accountKeyCacheKey(subsID, account, resourceGroup, getLatestAccountKey)
 	result := d.accountKeyRequests.DoChan(cacheKey, func() (interface{}, error) {
 		// Shared work outlives individual callers, but must still terminate.
 		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)

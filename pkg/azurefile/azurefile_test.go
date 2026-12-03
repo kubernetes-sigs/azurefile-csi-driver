@@ -2077,11 +2077,12 @@ func TestGetStorageAccesskeyWithSubsID(t *testing.T) {
 
 func TestAccountKeyCacheConcurrentRequests(t *testing.T) {
 	d := NewFakeDriver()
+	d.cloud.SubscriptionID = "sub"
 	ctrl := gomock.NewController(t)
 	factory := mock_azclient.NewMockClientFactory(ctrl)
 	accounts := mock_accountclient.NewMockInterface(ctrl)
 	d.cloud.ComputeClientFactory = factory
-	factory.EXPECT().GetAccountClientForSub("sub").Return(accounts, nil).Times(1)
+	factory.EXPECT().GetAccountClientForSub(gomock.Any()).Return(accounts, nil).Times(1)
 	accounts.EXPECT().ListKeys(gomock.Any(), "rg", "account").Return(
 		[]*armstorage.AccountKey{{Value: to.Ptr("identity-key")}}, nil,
 	).Times(1)
@@ -2096,7 +2097,11 @@ func TestAccountKeyCacheConcurrentRequests(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			keys[i], errs[i] = d.GetStorageAccesskeyWithSubsID(context.Background(), "sub", "account", "rg", false)
+			subsID := "sub"
+			if i%2 == 0 {
+				subsID = ""
+			}
+			keys[i], errs[i] = d.GetStorageAccesskeyWithSubsID(context.Background(), subsID, "account", "rg", false)
 		}(i)
 	}
 	close(start)
@@ -2104,6 +2109,33 @@ func TestAccountKeyCacheConcurrentRequests(t *testing.T) {
 	for i := range keys {
 		assert.NoError(t, errs[i])
 		assert.Equal(t, "identity-key", keys[i])
+	}
+}
+
+func TestAccountKeyCacheDefaultSubscription(t *testing.T) {
+	for _, subscriptions := range [][]string{{"", "sub"}, {"sub", ""}} {
+		t.Run(fmt.Sprintf("%q_then_%q", subscriptions[0], subscriptions[1]), func(t *testing.T) {
+			d := NewFakeDriver()
+			d.cloud.SubscriptionID = "sub"
+			ctrl := gomock.NewController(t)
+			factory := mock_azclient.NewMockClientFactory(ctrl)
+			accounts := mock_accountclient.NewMockInterface(ctrl)
+			d.cloud.ComputeClientFactory = factory
+			factory.EXPECT().GetAccountClientForSub(subscriptions[0]).Return(accounts, nil).Times(1)
+			accounts.EXPECT().ListKeys(gomock.Any(), "rg", "account").Return(
+				[]*armstorage.AccountKey{{Value: to.Ptr("identity-key")}}, nil,
+			).Times(1)
+
+			assert.Equal(t, d.accountKeyCacheKey("", "account", "rg", false),
+				d.accountKeyCacheKey("SUB", "account", "rg", false))
+			assert.NotEqual(t, d.accountKeyCacheKey("", "account", "rg", false),
+				d.accountKeyCacheKey("other-sub", "account", "rg", false))
+			for _, subsID := range subscriptions {
+				key, err := d.GetStorageAccesskeyWithSubsID(context.Background(), subsID, "account", "rg", false)
+				assert.NoError(t, err)
+				assert.Equal(t, "identity-key", key)
+			}
+		})
 	}
 }
 
@@ -2223,7 +2255,7 @@ func TestAccountKeyCacheScopeAndExpiration(t *testing.T) {
 		}
 	}
 
-	cacheKey := accountKeyCacheKey("sub", "account", "rg", false)
+	cacheKey := d.accountKeyCacheKey("sub", "account", "rg", false)
 	entry, exists, err := d.accountCacheMap.GetStore().GetByKey(cacheKey)
 	assert.NoError(t, err)
 	if !assert.True(t, exists) {
