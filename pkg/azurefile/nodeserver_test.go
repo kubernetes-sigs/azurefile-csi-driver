@@ -716,9 +716,34 @@ func TestNodePublishVolume(t *testing.T) {
 }
 
 func TestNodePublishVolumeInlineSecretNamespace(t *testing.T) {
-	for _, key := range []string{"", secretNamespaceField, "SecretNamespace", "\u017fecretNamespace"} {
+	for _, test := range []struct {
+		key                      string
+		expectedErrShouldContain string
+		expectedSecretReadCount  int
+	}{
+		{
+			key:                      "",
+			expectedErrShouldContain: "not found",
+			expectedSecretReadCount:  1,
+		},
+		{
+			key:                      secretNamespaceField,
+			expectedErrShouldContain: "not found",
+			expectedSecretReadCount:  1,
+		},
+		{
+			key:                      "SecretNamespace",
+			expectedErrShouldContain: "not found",
+			expectedSecretReadCount:  1,
+		},
+		{
+			key:                      "\u017fecretNamespace",
+			expectedErrShouldContain: "contains non-ASCII volume attribute",
+			expectedSecretReadCount:  0,
+		},
+	} {
 		for _, mode := range []string{inlineVolumeSecretAuthzOff, inlineVolumeSecretAuthzEnforce} {
-			t.Run(key+"/"+mode, func(t *testing.T) {
+			t.Run(test.key+"/"+mode, func(t *testing.T) {
 				const podNS = "app-ns"
 				const secretName = "azure-secret"
 				d := NewFakeDriver()
@@ -744,8 +769,8 @@ func TestNodePublishVolumeInlineSecretNamespace(t *testing.T) {
 					pvcNamespaceKey:   "other-ns",
 					secretNameField:   secretName,
 				}
-				if key != "" {
-					volumeContext[key] = "other-ns"
+				if test.key != "" {
+					volumeContext[test.key] = "other-ns"
 				}
 				_, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
 					VolumeId:      "inline-volume",
@@ -759,7 +784,7 @@ func TestNodePublishVolumeInlineSecretNamespace(t *testing.T) {
 				// A missing Secret stops the request before any filesystem mount.
 				assert.Equal(t, codes.InvalidArgument, status.Code(err))
 				if assert.Error(t, err) {
-					assert.Contains(t, err.Error(), "not found")
+					assert.Contains(t, err.Error(), test.expectedErrShouldContain)
 				}
 				var secretReads int
 				for _, action := range client.Actions() {
@@ -769,10 +794,73 @@ func TestNodePublishVolumeInlineSecretNamespace(t *testing.T) {
 						assert.Equal(t, secretName, action.(testingclient.GetAction).GetName())
 					}
 				}
-				assert.Equal(t, 1, secretReads)
-				assert.Equal(t, podNS, volumeContext[secretNamespaceField])
+				assert.Equal(t, test.expectedSecretReadCount, secretReads)
+				if test.expectedSecretReadCount > 0 {
+					assert.Equal(t, podNS, volumeContext[secretNamespaceField])
+				}
 			})
 		}
+	}
+}
+
+func TestNodePublishVolumeInlineAttributeKeys(t *testing.T) {
+	tests := []struct {
+		name       string
+		key        string
+		value      string
+		rejectKey  bool
+		rejectOpts bool
+	}{
+		{name: "single dotted I mount options key", key: "mountOpt\u0130ons", value: "ro", rejectKey: true},
+		{name: "dotted I key with recursive bind", key: "mountOpt\u0130ons", value: "rbind", rejectKey: true},
+		{name: "single long s namespace key", key: "\u017fecretNamespace", value: "other-ns", rejectKey: true},
+		{name: "single Kelvin sign account key", key: "getAccount\u212aeyFromSecret", value: "false", rejectKey: true},
+		{name: "Unicode server key", key: "\u017ferver", value: "example", rejectKey: true},
+		{name: "Unicode unknown key", key: "custom\u00e9", value: "value", rejectKey: true},
+		{name: "invalid UTF-8 key", key: "custom\xff", value: "value", rejectKey: true},
+		{name: "ASCII mixed case options", key: "MountOptions", value: "ro"},
+		{name: "ASCII uppercase denied options", key: "MOUNTOPTIONS", value: "bind", rejectOpts: true},
+		{name: "Unicode values remain supported", key: "custom", value: "\u0130\u017f\u212a"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			d := NewFakeDriver()
+			d.mounter = &mount.SafeFormatAndMount{Interface: mount.NewFakeMounter(nil)}
+			client := fake.NewSimpleClientset()
+			d.kubeClient = client
+			volumeContext := map[string]string{
+				ephemeralField:    trueValue,
+				podNamespaceField: "app-ns",
+				secretNameField:   "azure-secret",
+				test.key:          test.value,
+			}
+			_, err := d.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId:      "inline-volume",
+				TargetPath:    filepath.Join(t.TempDir(), "mount"),
+				VolumeContext: volumeContext,
+				VolumeCapability: &csi.VolumeCapability{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+				},
+			})
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			if !assert.Error(t, err) {
+				return
+			}
+			if test.rejectKey {
+				assert.Contains(t, err.Error(), "non-ASCII volume attribute key")
+				assert.Empty(t, client.Actions(), "reject ambiguous keys before credential lookup")
+				assert.NotContains(t, volumeContext, secretNamespaceField, "reject keys before modifying the context")
+			} else if test.rejectOpts {
+				assert.Contains(t, err.Error(), "mount option")
+				assert.Empty(t, client.Actions())
+			} else {
+				// A missing Secret stops accepted attributes before any filesystem mount.
+				assert.Contains(t, err.Error(), "not found")
+				assert.Len(t, client.Actions(), 1)
+				assert.Equal(t, test.value, volumeContext[test.key])
+			}
+		})
 	}
 }
 
@@ -1984,6 +2072,25 @@ func TestValidateInlineSMBMountOptions(t *testing.T) {
 		{
 			desc:         "unknown option is not denied",
 			mountOptions: []string{"unknown=value"},
+		},
+		{
+			desc:          "non-ASCII option key",
+			mountOptions:  []string{"rb\u0130nd"},
+			expectedError: "non-ASCII mount option key \"rb\u0130nd\" is not supported for ephemeral volumes",
+		},
+		{
+			desc:          "packed non-ASCII option key",
+			mountOptions:  []string{"ro,\u017fec=krb5"},
+			expectedError: "non-ASCII mount option key \"\u017fec\" is not supported for ephemeral volumes",
+		},
+		{
+			desc:          "invalid UTF-8 option key",
+			mountOptions:  []string{"custom\xff=value"},
+			expectedError: `non-ASCII mount option key "custom\xff" is not supported for ephemeral volumes`,
+		},
+		{
+			desc:         "Unicode option value",
+			mountOptions: []string{"unknown=\u0130\u017f\u212a"},
 		},
 	}
 

@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -56,6 +57,7 @@ import (
 
 var getRuntimeClassForPodFunc = getRuntimeClassForPod
 var isConfidentialRuntimeClassFunc = isConfidentialRuntimeClass
+var nonASCIIKey = regexp.MustCompile(`[^\x00-\x7F]`)
 
 type MountClient struct {
 	service mount_azurefile.MountServiceClient
@@ -103,6 +105,12 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	serviceAccountTokens := getServiceAccountTokens(secrets, context)
 	if context != nil {
 		if strings.EqualFold(context[ephemeralField], trueValue) {
+			// Keep case-folded validation and lowercased mount parsing equivalent.
+			for key := range context {
+				if nonASCIIKey.MatchString(key) {
+					return nil, status.Errorf(codes.InvalidArgument, "ephemeral volume request contains non-ASCII volume attribute key %q", key)
+				}
+			}
 			// Reject case duplicate keys
 			if key, ok := caseCollidingKey(context); ok {
 				return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("ephemeral volume request contains case-colliding volume attribute keys that normalize to %q", key))
@@ -377,6 +385,9 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	performChmodOp := (mountPermissions > 0)
 	fsGroupChangePolicy := d.fsGroupChangePolicy
 	for k, v := range context {
+		if nonASCIIKey.MatchString(k) {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("non-ASCII volumeAttribute %q is not supported", k))
+		}
 		switch strings.ToLower(k) {
 		case fsTypeField:
 			fsType = v
@@ -1313,6 +1324,9 @@ func validateInlineSMBMountOptions(mountOptions []string) error {
 			key = strings.TrimSpace(key)
 			if key == "" {
 				continue
+			}
+			if nonASCIIKey.MatchString(key) {
+				return fmt.Errorf("non-ASCII mount option key %q is not supported for ephemeral volumes", key)
 			}
 			if _, denied := deniedInlineSMBMountOptions[strings.ToLower(key)]; denied {
 				return fmt.Errorf("mount option %q is not supported for ephemeral volumes", key)
