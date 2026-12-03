@@ -2808,3 +2808,133 @@ func TestValidateDiskIsRegularFile(t *testing.T) {
 		})
 	}
 }
+
+// fakeCredentialCacheCommand exercises the real command boundary without using
+// Entra, Kerberos, or an installed azfilesauthmanager binary.
+func fakeCredentialCacheCommand(t *testing.T) (string, func() int) {
+	t.Helper()
+	skipIfTestingOnWindows(t)
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	succeed := filepath.Join(dir, "succeed")
+	script := "#!/bin/sh\nprintf 'call\\n' >> \"$AZUREFILE_TEST_AUTH_CALLS\"\nif [ ! -f \"$AZUREFILE_TEST_AUTH_SUCCESS\" ]; then\n  echo 'test authentication rejected'\n  exit 1\nfi\n"
+	if err := os.WriteFile(filepath.Join(dir, "azfilesauthmanager"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AZUREFILE_TEST_AUTH_CALLS", calls)
+	t.Setenv("AZUREFILE_TEST_AUTH_SUCCESS", succeed)
+	return succeed, func() int {
+		t.Helper()
+		data, err := os.ReadFile(calls)
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(data), "call\n")
+	}
+}
+
+func TestNodePublishVolumeWorkloadIdentityAuthenticationRetry(t *testing.T) {
+	skipIfTestingOnWindows(t)
+	for _, ephemeral := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ephemeral=%t", ephemeral), func(t *testing.T) {
+			succeed, authCalls := fakeCredentialCacheCommand(t)
+			originalTokenDir := defaultAzureOAuthTokenDir
+			defaultAzureOAuthTokenDir = t.TempDir()
+			t.Cleanup(func() { defaultAzureOAuthTokenDir = originalTokenDir })
+			d := NewFakeDriver()
+			fakeMounter := mount.NewFakeMounter(nil)
+			d.mounter = &mount.SafeFormatAndMount{Interface: fakeMounter}
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:         "rg#testaccount#testshare",
+				TargetPath:       filepath.Join(t.TempDir(), "target"),
+				VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
+				VolumeContext: map[string]string{
+					mountWithWITokenField:    "true",
+					mountPermissionsField:    "0755",
+					clientIDField:            "test-client-id",
+					tenantIDField:            "test-tenant-id",
+					storageAccountField:      "testaccount",
+					shareNameField:           "testshare",
+					ephemeralField:           fmt.Sprint(ephemeral),
+					serviceAccountTokenField: `{"api://AzureADTokenExchange":{"token":"test-federated-token","expirationTimestamp":"2025-01-01T00:00:00Z"}}`,
+				},
+			}
+			tokenPath := filepath.Join(defaultAzureOAuthTokenDir, "test-client-id-testaccount-"+hashVolumeIDForTokenFile(req.VolumeId))
+			for attempt := 1; attempt <= 2; attempt++ {
+				_, err := d.NodePublishVolume(context.Background(), req)
+				if assert.Error(t, err) {
+					assert.Equal(t, codes.Internal, status.Code(err))
+					assert.Contains(t, err.Error(), "setCredentialCache failed")
+				}
+				assert.Equal(t, attempt, authCalls(), "identical token must authenticate again after failure")
+				assert.Empty(t, fakeMounter.GetLog(), "authentication failure must not mount the volume")
+				token, err := os.ReadFile(tokenPath)
+				assert.NoError(t, err)
+				assert.Equal(t, "test-federated-token", string(token), "failed authentication leaves the token file for retry")
+			}
+			if err := os.WriteFile(succeed, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 3, authCalls())
+			if runtime.GOOS == "darwin" {
+				// SMBMount is a no-op on macOS. Seed the fake mount so the
+				// republish below still exercises an already-mounted volume.
+				assert.Empty(t, fakeMounter.GetLog())
+				assert.NoError(t, fakeMounter.Mount("//testaccount.file.core.windows.net/testshare", req.TargetPath, cifs, nil))
+			}
+			assert.NotEmpty(t, fakeMounter.GetLog())
+			mounted, err := d.ensureMountPoint(req.TargetPath, 0755, false, ephemeral)
+			assert.NoError(t, err)
+			assert.True(t, mounted, "republish must exercise an already-mounted volume")
+			fakeMounter.ResetLog()
+			_, err = d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 4, authCalls(), "even an existing mount must authenticate its workload token")
+			assert.Empty(t, fakeMounter.GetLog(), "healthy republish should reuse the existing mount")
+			req.VolumeContext[serviceAccountTokenField] = strings.ReplaceAll(req.VolumeContext[serviceAccountTokenField], "test-federated-token", "rotated-federated-token")
+			_, err = d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 5, authCalls())
+			token, err := os.ReadFile(tokenPath)
+			assert.NoError(t, err)
+			assert.Equal(t, "rotated-federated-token", string(token))
+		})
+	}
+}
+
+func TestSetCredentialCacheWithOAuthTokenAuthenticationRetry(t *testing.T) {
+	succeed, authCalls := fakeCredentialCacheCommand(t)
+	d := NewFakeDriver()
+	const server = "testaccount.file.core.windows.net"
+	const token = "test-oauth-token"
+	d.kubeClient = fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-secret", Namespace: "default"},
+		Data:       map[string][]byte{defaultSecretAccountName: []byte("testaccount"), defaultSecretOAuthToken: []byte(token)},
+	})
+	volumeContext := map[string]string{secretNameField: "test-secret", serverNameField: server}
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err := d.setCredentialCacheWithOAuthToken(context.Background(), "vol", volumeContext)
+		assert.Error(t, err)
+		assert.Equal(t, attempt, authCalls())
+		_, cached := d.oauthTokenSHAMap.Load(server)
+		assert.False(t, cached, "failed authentication must not cache the token hash")
+	}
+	if err := os.WriteFile(succeed, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := d.setCredentialCacheWithOAuthToken(context.Background(), "vol", volumeContext)
+	assert.NoError(t, err)
+	assert.Equal(t, 3, authCalls())
+	cached, ok := d.oauthTokenSHAMap.Load(server)
+	assert.True(t, ok)
+	assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(token))), cached)
+	_, err = d.setCredentialCacheWithOAuthToken(context.Background(), "vol", volumeContext)
+	assert.NoError(t, err)
+	assert.Equal(t, 3, authCalls(), "successful OAuth authentication should deduplicate an unchanged token")
+}

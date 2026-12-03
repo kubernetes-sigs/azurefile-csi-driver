@@ -1042,8 +1042,8 @@ func TestGetAccountInfoCacheWriteback(t *testing.T) {
 // TestGetAccountInfoWorkloadIdentityTokenFile covers the workload-identity
 // token-file behaviors: (1) the token cache filename must be unique per volume
 // so shared clientID/accountName do not race on one shared file. (2) when the
-// token file is unchanged, (for inline volumes only) GetAccountInfo must still
-// return a non-empty tokenFilePath so the caller always refreshes the
+// token file is unchanged, GetAccountInfo must still return a non-empty
+// tokenFilePath for both static and inline volumes so the caller refreshes the
 // credential cache.
 func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 	skipIfTestingOnWindows(t)
@@ -1108,17 +1108,32 @@ func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 	assert.NoError(t, readErr)
 	assert.Equal(t, tokenValue, string(written))
 
-	// unchanged token, non-ephemeral volume: return an empty path so the caller
-	// skips the (unnecessary) credential-cache refresh.
-	tokenFilePathNonEphemeral, err := getTokenFilePath("volume-A", baseContext())
-	assert.NoError(t, err)
-	assert.Empty(t, tokenFilePathNonEphemeral, "unchanged token on a non-ephemeral volume must return an empty path")
+	// An unchanged token must not suppress authentication on a static volume.
+	for _, ephemeral := range []string{"", "false", "FALSE"} {
+		reqContext := baseContext()
+		if ephemeral != "" {
+			reqContext[ephemeralField] = ephemeral
+		}
+		tokenFilePathNonEphemeral, err := getTokenFilePath("volume-A", reqContext)
+		assert.NoError(t, err)
+		assert.Equal(t, tokenFilePathA, tokenFilePathNonEphemeral, "unchanged token on a static volume must still return the token file path")
+	}
 
 	// unchanged token, ephemeral inline volume: still return the token file path
 	// (non-empty) so the caller refreshes the credential cache and re-enforces identity.
 	tokenFilePathEphemeral, err := getTokenFilePath("volume-A", ephemeralContext())
 	assert.NoError(t, err)
 	assert.Equal(t, tokenFilePathA, tokenFilePathEphemeral, "unchanged token on an ephemeral volume must still return the token file path, not empty")
+
+	// Rotation overwrites the same volume-specific file and still returns its path.
+	rotatedContext := baseContext()
+	rotatedContext[serviceAccountTokenField] = strings.ReplaceAll(saToken, tokenValue, "rotated-test-token")
+	rotatedPath, err := getTokenFilePath("volume-A", rotatedContext)
+	assert.NoError(t, err)
+	assert.Equal(t, tokenFilePathA, rotatedPath)
+	written, readErr = os.ReadFile(rotatedPath)
+	assert.NoError(t, readErr)
+	assert.Equal(t, "rotated-test-token", string(written))
 }
 
 func TestCreateDisk(t *testing.T) {

@@ -1016,12 +1016,10 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 		existingToken, readErr := os.ReadFile(tokenFilePath)
 		if readErr == nil && string(existingToken) == token {
 			klog.V(4).Infof("the token file(%s) already exists and the token value is the same, no need to rewrite the token file", tokenFilePath)
-			if strings.EqualFold(getValueInMap(reqContext, ephemeralField), trueValue) {
-				// The token file is unchanged, but return token file path so caller
-				// refreshes credential cache via setCredentialCache (inline only).
-				return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, nil
-			}
-			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, "", nil
+			// An unchanged token file does not imply that authentication succeeded.
+			// Always return its path so the caller refreshes the credential cache,
+			// including when retrying a failed authentication for a static volume.
+			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, nil
 		}
 		// write token to a file
 		if err := os.WriteFile(tokenFilePath, []byte(token), 0600); err != nil {
