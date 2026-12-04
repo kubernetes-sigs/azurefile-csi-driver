@@ -205,8 +205,12 @@ spec:
         - name: azfilesrefresh
           image: mcr.microsoft.com/k8s/csi/azurefile-csi:latest
           imagePullPolicy: IfNotPresent
-          command:
-            - "azfilesrefresh"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              touch /var/log/azfilesrefresh.log
+              ln -sf /dev/stdout /var/log/azfilesrefresh.log
+              exec azfilesrefresh
           securityContext:
             privileged: true
             capabilities:
