@@ -118,6 +118,54 @@ var _ = ginkgo.Describe("TestCreateVolume", func() {
 	ginkgo.AfterEach(func() {
 		ctrl.Finish()
 	})
+	ginkgo.DescribeTable("provisioned account key cache uses the default subscription",
+		func(ctx context.Context, subsID string) {
+			d.cloud.SubscriptionID = "sub"
+			d.cloud.ResourceGroup = "rg"
+			d.cloud.Location = "centralus"
+			accountClient := d.cloud.ComputeClientFactory.GetAccountClient().(*mock_accountclient.MockInterface)
+			accountClient.EXPECT().List(gomock.Any(), "rg").Return([]*armstorage.Account{}, nil)
+			accountClient.EXPECT().Create(gomock.Any(), "rg", gomock.Any(), gomock.Any()).Return(nil, nil)
+			accountClient.EXPECT().ListKeys(gomock.Any(), "rg", gomock.Any()).Return(
+				[]*armstorage.AccountKey{{Value: to.Ptr("provisioned-key")}}, nil,
+			).Times(1)
+			mockFileClient.EXPECT().Create(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&armstorage.FileShare{FileShareProperties: &armstorage.FileShareProperties{}}, nil,
+			).AnyTimes()
+			mockFileClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&armstorage.FileShare{FileShareProperties: &armstorage.FileShareProperties{ShareQuota: &fakeShareQuota}}, nil,
+			).AnyTimes()
+
+			parameters := map[string]string{
+				resourceGroupField:         "rg",
+				locationField:              "centralus",
+				storeAccountKeyField:       "false",
+				storageEndpointSuffixField: "core.windows.net",
+			}
+			if subsID != "" {
+				parameters[subscriptionIDField] = subsID
+			}
+			resp, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{
+				Name:               "default-subscription-cache",
+				VolumeCapabilities: stdVolCap,
+				CapacityRange:      stdCapRange,
+				Parameters:         parameters,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			// GetAccountInfo resolves an omitted subscription before the cache lookup.
+			_, account, key, _, _, resolvedSub, _, _, err := d.GetAccountInfo(ctx, resp.GetVolume().GetVolumeId(), nil, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resolvedSub).To(gomega.Equal("sub"))
+			gomega.Expect(key).To(gomega.Equal("provisioned-key"))
+			for _, lookupSub := range []string{"", "sub"} {
+				key, err := d.GetStorageAccesskeyWithSubsID(ctx, lookupSub, account, "rg", false)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(key).To(gomega.Equal("provisioned-key"))
+			}
+		},
+		ginkgo.Entry("omitted subscription ID", ""),
+		ginkgo.Entry("explicit default subscription ID", "sub"),
+	)
 	ginkgo.When("Controller Capability missing", func() {
 		ginkgo.It("should fail", func(ctx context.Context) {
 			req := &csi.CreateVolumeRequest{
