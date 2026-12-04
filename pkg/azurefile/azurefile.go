@@ -40,6 +40,7 @@ import (
 	"github.com/google/uuid"
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"github.com/rubiojr/go-vhd/vhd"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -282,8 +283,9 @@ type Driver struct {
 	volumeLocks *volumeLocks
 	// a map storing all volumes created by this driver <volumeName, accountName>
 	volMap sync.Map
-	// a timed cache storing all account name and keys retrieved by this driver <accountName, accountkey>
-	accountCacheMap azcache.Resource
+	// Only keys obtained using the driver's ARM identity belong in this cache.
+	accountCacheMap    azcache.Resource
+	accountKeyRequests singleflight.Group
 	// a map storing all secret names created by this driver <secretCacheKey, "">
 	secretCacheMap azcache.Resource
 	// a map storing all volumes using data plane API <volumeID, value>
@@ -375,14 +377,14 @@ func NewDriver(options *DriverOptions) *Driver {
 		klog.Fatalf("%v", err)
 	}
 
+	if driver.accountCacheMap, err = azcache.NewTimedCache(3*time.Minute, getter, false); err != nil {
+		klog.Fatalf("%v", err)
+	}
+
 	if options.SkipMatchingTagCacheExpireInMinutes <= 0 {
 		options.SkipMatchingTagCacheExpireInMinutes = 30 // default expire in 30 minutes
 	}
 	if driver.skipMatchingTagCache, err = azcache.NewTimedCache(time.Duration(options.SkipMatchingTagCacheExpireInMinutes)*time.Minute, getter, false); err != nil {
-		klog.Fatalf("%v", err)
-	}
-
-	if driver.accountCacheMap, err = azcache.NewTimedCache(3*time.Minute, getter, false); err != nil {
 		klog.Fatalf("%v", err)
 	}
 
@@ -917,34 +919,24 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 	}
 
 	if len(secrets) == 0 {
-		// if request context does not contain secrets, get secrets in the following order:
-		// 1. get account key from cache first
-		cache, errCache := d.accountCacheMap.Get(ctx, accountName, azcache.CacheReadTypeDefault)
-		if errCache != nil {
-			return rgName, accountName, accountKey, fileShareName, diskName, subsID, errCache
+		// Resolve credentials for this request; an account name alone does not
+		// authorize reuse of credentials obtained for another request.
+		if secretName == "" && accountName != "" {
+			secretName = fmt.Sprintf(secretNameTemplate, accountName)
 		}
-		if cache != nil {
-			accountKey = cache.(string)
-		} else {
-			if secretName == "" && accountName != "" {
-				secretName = fmt.Sprintf(secretNameTemplate, accountName)
+		if secretName != "" {
+			var name string
+			name, accountKey, err = d.GetStorageAccountFromSecret(ctx, secretName, secretNamespace)
+			if name != "" {
+				accountName = name
 			}
-			if secretName != "" {
-				var name string
-				// 2. if not found in cache, get account key from kubernetes secret
-				name, accountKey, err = d.GetStorageAccountFromSecret(ctx, secretName, secretNamespace)
-				if name != "" {
-					accountName = name
-				}
-				if err != nil {
-					// 3. if failed to get account key from kubernetes secret, use cluster identity to get account key
-					klog.Warningf("GetStorageAccountFromSecret(%s, %s) failed with error: %v", secretName, secretNamespace, err)
-					if !getAccountKeyFromSecret && accountName != "" {
-						klog.V(2).Infof("use cluster identity to get account key from (%s, %s, %s)", subsID, rgName, accountName)
-						accountKey, err = d.GetStorageAccesskeyWithSubsID(ctx, subsID, accountName, rgName, getLatestAccountKey)
-						if err != nil {
-							klog.Errorf("GetStorageAccesskey(%s, %s, %s) failed with error: %v", subsID, rgName, accountName, err)
-						}
+			if err != nil {
+				klog.Warningf("GetStorageAccountFromSecret(%s, %s) failed with error: %v", secretName, secretNamespace, err)
+				if !getAccountKeyFromSecret && accountName != "" {
+					klog.V(2).Infof("use cluster identity to get account key from (%s, %s, %s)", subsID, rgName, accountName)
+					accountKey, err = d.GetStorageAccesskeyWithSubsID(ctx, subsID, accountName, rgName, getLatestAccountKey)
+					if err != nil {
+						klog.Errorf("GetStorageAccesskey(%s, %s, %s) failed with error: %v", subsID, rgName, accountName, err)
 					}
 				}
 			}
@@ -960,9 +952,6 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 		}
 	}
 
-	if err == nil && accountKey != "" {
-		d.accountCacheMap.Set(accountName, accountKey)
-	}
 	return rgName, accountName, accountKey, fileShareName, diskName, subsID, err
 }
 
@@ -1267,15 +1256,6 @@ func (d *Driver) GetStorageAccesskey(ctx context.Context, accountOptions *storag
 	}
 
 	accountName := accountOptions.Name
-	// read account key from cache first
-	cache, err := d.accountCacheMap.Get(ctx, accountName, azcache.CacheReadTypeDefault)
-	if err != nil {
-		return "", err
-	}
-	if cache != nil {
-		return cache.(string), nil
-	}
-
 	// read from k8s secret first
 	if secretName == "" {
 		secretName = fmt.Sprintf(secretNameTemplate, accountName)
@@ -1286,22 +1266,63 @@ func (d *Driver) GetStorageAccesskey(ctx context.Context, accountOptions *storag
 		accountKey, err = d.GetStorageAccesskeyWithSubsID(ctx, accountOptions.SubscriptionID, accountOptions.Name, accountOptions.ResourceGroup, accountOptions.GetLatestAccountKey)
 	}
 
-	if err == nil && accountKey != "" {
-		d.accountCacheMap.Set(accountName, accountKey)
-	}
 	return accountKey, err
 }
 
-// GetStorageAccesskeyWithSubsID get Azure storage account key from storage account directly
+// accountKeyCacheKey scopes ARM credentials to the storage resource and key
+// selection policy within a driver instance. It must not be used for Secret credentials.
+// An omitted subscription resolves to the driver's configured subscription.
+func (d *Driver) accountKeyCacheKey(subsID, account, resourceGroup string, getLatestAccountKey bool) string {
+	if subsID == "" {
+		subsID = d.cloud.SubscriptionID
+	}
+	return fmt.Sprintf("%q/%q/%q/%t",
+		strings.ToLower(subsID), strings.ToLower(resourceGroup), strings.ToLower(account), getLatestAccountKey)
+}
+
+// GetStorageAccesskeyWithSubsID gets an account key using the driver's ARM identity.
+// Callers must establish that identity-based authentication is allowed before calling.
 func (d *Driver) GetStorageAccesskeyWithSubsID(ctx context.Context, subsID, account, resourceGroup string, getLatestAccountKey bool) (string, error) {
 	if d.cloud == nil || d.cloud.ComputeClientFactory == nil {
 		return "", fmt.Errorf("could not get account key: cloud or ComputeClientFactory is nil")
 	}
-	accountClient, err := d.cloud.ComputeClientFactory.GetAccountClientForSub(subsID)
-	if err != nil {
-		return "", err
+	cacheKey := d.accountKeyCacheKey(subsID, account, resourceGroup, getLatestAccountKey)
+	result := d.accountKeyRequests.DoChan(cacheKey, func() (interface{}, error) {
+		// Shared work outlives individual callers, but must still terminate.
+		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		cached, err := d.accountCacheMap.Get(lookupCtx, cacheKey, azcache.CacheReadTypeDefault)
+		if err != nil {
+			return nil, err
+		}
+		if cached != nil {
+			return cached, nil
+		}
+		accountClient, err := d.cloud.ComputeClientFactory.GetAccountClientForSub(subsID)
+		if err != nil {
+			return nil, err
+		}
+		accountKey, err := d.cloud.GetStorageAccesskey(lookupCtx, accountClient, account, resourceGroup, getLatestAccountKey)
+		if err != nil {
+			return nil, err
+		}
+		if accountKey != "" {
+			d.accountCacheMap.Set(cacheKey, accountKey)
+		}
+		return accountKey, nil
+	})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case key := <-result:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if key.Err != nil {
+			return "", key.Err
+		}
+		return key.Val.(string), nil
 	}
-	return d.cloud.GetStorageAccesskey(ctx, accountClient, account, resourceGroup, getLatestAccountKey)
 }
 
 // GetStorageAccountFromSecret get storage account key from k8s secret
