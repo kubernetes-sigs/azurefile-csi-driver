@@ -1139,12 +1139,6 @@ func TestStorageCredentialsIdentityFallback(t *testing.T) {
 	}
 }
 
-// TestGetAccountInfoWorkloadIdentityTokenFile covers the workload-identity
-// token-file behaviors: (1) the token cache filename must be unique per volume
-// so shared clientID/accountName do not race on one shared file. (2) when the
-// token file is unchanged, GetAccountInfo must still return a non-empty
-// tokenFilePath for both static and inline volumes so the caller refreshes the
-// credential cache.
 func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 	skipIfTestingOnWindows(t)
 
@@ -1172,12 +1166,6 @@ func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 			serviceAccountTokenField: saToken,
 		}
 	}
-	ephemeralContext := func() map[string]string {
-		ctx := baseContext()
-		ctx[ephemeralField] = "true"
-		return ctx
-	}
-
 	getTokenFilePath := func(volumeID string, reqContext map[string]string) (string, error) {
 		rgName, returnedAccountName, accountKey, fileShareName, diskName, subsID, returnedTenantID, tokenFilePath, err := d.GetAccountInfo(context.Background(), volumeID, nil, reqContext)
 		_ = rgName
@@ -1190,50 +1178,170 @@ func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 		return tokenFilePath, err
 	}
 
-	// distinct volume IDs must yield distinct token file paths.
-	tokenFilePathA, err := getTokenFilePath("volume-A", baseContext())
-	assert.NoError(t, err)
-	tokenFilePathB, err := getTokenFilePath("volume-B", baseContext())
-	assert.NoError(t, err)
+	for _, ephemeral := range []string{"", "false", "FALSE", "true"} {
+		for _, podUID := range []string{"", "test-pod-uid"} {
+			t.Run(fmt.Sprintf("ephemeral=%s/podUID=%s", ephemeral, podUID), func(t *testing.T) {
+				volumeID := t.Name()
+				reqContext := baseContext()
+				reqContext[ephemeralField] = ephemeral
+				reqContext[podUUIDField] = podUID
+				name := clientID + "-" + accountName + "-" + hashVolumeIDForTokenFile(volumeID)
+				if podUID != "" {
+					name += "-" + podUID
+				}
+				finalPath := filepath.Join(tokenDir, name)
+				pendingPath := finalPath + tokenFileTemporarySuffix
+				assertContents := func(path, expected string) {
+					t.Helper()
+					data, err := os.ReadFile(path)
+					assert.NoError(t, err)
+					assert.Equal(t, expected, string(data))
+				}
 
-	assert.NotEmpty(t, tokenFilePathA)
-	assert.NotEmpty(t, tokenFilePathB)
-	assert.NotEqual(t, tokenFilePathA, tokenFilePathB, "token file path must be unique per volume ID")
-	assert.True(t, strings.HasSuffix(tokenFilePathA, hashVolumeIDForTokenFile("volume-A")))
-	assert.True(t, strings.HasSuffix(tokenFilePathB, hashVolumeIDForTokenFile("volume-B")))
-	assert.Equal(t, filepath.Join(tokenDir, clientID+"-"+accountName+"-"+hashVolumeIDForTokenFile("volume-A")), tokenFilePathA)
+				path, err := getTokenFilePath(volumeID, reqContext)
+				assert.NoError(t, err)
+				assert.Equal(t, pendingPath, path)
+				assert.NoFileExists(t, finalPath)
+				assertContents(pendingPath, tokenValue)
+				info, err := os.Stat(pendingPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
 
-	// token file was actually written with the parsed token value.
-	written, readErr := os.ReadFile(tokenFilePathA)
-	assert.NoError(t, readErr)
-	assert.Equal(t, tokenValue, string(written))
+				path, err = getTokenFilePath(volumeID, reqContext)
+				assert.NoError(t, err)
+				assert.Equal(t, pendingPath, path, "pending authentication must be retried with the same JWT")
+				assert.NoFileExists(t, finalPath)
 
-	// An unchanged token must not suppress authentication on a static volume.
-	for _, ephemeral := range []string{"", "false", "FALSE"} {
-		reqContext := baseContext()
-		if ephemeral != "" {
-			reqContext[ephemeralField] = ephemeral
+				// NodeStageVolume commits the file only after authentication succeeds.
+				if err := os.Rename(pendingPath, finalPath); err != nil {
+					t.Fatal(err)
+				}
+				path, err = getTokenFilePath(volumeID, reqContext)
+				assert.NoError(t, err)
+				assert.Empty(t, path, "a successfully authenticated unchanged JWT should skip credential setup")
+				assert.NoFileExists(t, pendingPath)
+				assertContents(finalPath, tokenValue)
+
+				reqContext[serviceAccountTokenField] = strings.ReplaceAll(saToken, tokenValue, "rotated-test-token")
+				for attempt := 0; attempt < 2; attempt++ {
+					path, err = getTokenFilePath(volumeID, reqContext)
+					assert.NoError(t, err)
+					assert.Equal(t, pendingPath, path, "rotation must authenticate until committed")
+					assertContents(pendingPath, "rotated-test-token")
+					assertContents(finalPath, tokenValue)
+				}
+				if err := os.Rename(pendingPath, finalPath); err != nil {
+					t.Fatal(err)
+				}
+				path, err = getTokenFilePath(volumeID, reqContext)
+				assert.NoError(t, err)
+				assert.Empty(t, path)
+				assert.NoFileExists(t, pendingPath)
+				assertContents(finalPath, "rotated-test-token")
+			})
 		}
-		tokenFilePathNonEphemeral, err := getTokenFilePath("volume-A", reqContext)
-		assert.NoError(t, err)
-		assert.Equal(t, tokenFilePathA, tokenFilePathNonEphemeral, "unchanged token on a static volume must still return the token file path")
 	}
 
-	// unchanged token, ephemeral inline volume: still return the token file path
-	// (non-empty) so the caller refreshes the credential cache and re-enforces identity.
-	tokenFilePathEphemeral, err := getTokenFilePath("volume-A", ephemeralContext())
-	assert.NoError(t, err)
-	assert.Equal(t, tokenFilePathA, tokenFilePathEphemeral, "unchanged token on an ephemeral volume must still return the token file path, not empty")
+	t.Run("distinct volumes and pods have separate files", func(t *testing.T) {
+		paths := make(map[string]bool)
+		for _, volumeID := range []string{"volume-A", "volume-B"} {
+			for _, podUID := range []string{"pod-A", "pod-B"} {
+				reqContext := baseContext()
+				reqContext[podUUIDField] = podUID
+				reqContext[serviceAccountTokenField] = strings.ReplaceAll(saToken, tokenValue, podUID+"-token")
+				path, err := getTokenFilePath(volumeID, reqContext)
+				assert.NoError(t, err)
+				assert.Equal(t, filepath.Join(tokenDir, clientID+"-"+accountName+"-"+hashVolumeIDForTokenFile(volumeID)+"-"+podUID+tokenFileTemporarySuffix), path)
+				assert.False(t, paths[path], "each volume and Pod pair must have its own file")
+				paths[path] = true
+			}
+		}
+		for path := range paths {
+			data, err := os.ReadFile(path)
+			assert.NoError(t, err)
+			if strings.Contains(filepath.Base(path), "-pod-A") {
+				assert.Equal(t, "pod-A-token", string(data))
+			} else {
+				assert.Equal(t, "pod-B-token", string(data))
+			}
+		}
+	})
+}
 
-	// Rotation overwrites the same volume-specific file and still returns its path.
-	rotatedContext := baseContext()
-	rotatedContext[serviceAccountTokenField] = strings.ReplaceAll(saToken, tokenValue, "rotated-test-token")
-	rotatedPath, err := getTokenFilePath("volume-A", rotatedContext)
+func TestGetTokenFilesForTarget(t *testing.T) {
+	skipIfTestingOnWindows(t)
+	originalTokenDir := defaultAzureOAuthTokenDir
+	defaultAzureOAuthTokenDir = t.TempDir()
+	t.Cleanup(func() { defaultAzureOAuthTokenDir = originalTokenDir })
+	const (
+		volumeID = "rg#testaccount#testshare"
+		podUID   = "b2804c3e-eb46-47e2-b068-4b1d0444f1ae"
+	)
+	root := t.TempDir()
+	target := filepath.Join(root, "pods", podUID, "volumes", "kubernetes.io~csi", "volume", "mount")
+	baseName := "test-client-id-testaccount-" + hashVolumeIDForTokenFile(volumeID) + "-" + podUID
+	expected := []string{
+		filepath.Join(defaultAzureOAuthTokenDir, baseName),
+		filepath.Join(defaultAzureOAuthTokenDir, baseName+tokenFileTemporarySuffix),
+	}
+	unrelated := []string{
+		baseName + ".bak",
+		baseName + tokenFileTemporarySuffix + ".bak",
+		"test-client-id-testaccount-" + hashVolumeIDForTokenFile(volumeID),
+		"test-client-id-testaccount-" + hashVolumeIDForTokenFile(volumeID) + "-1640546c-bca4-4ea5-85c8-51970d6700dd",
+		"test-client-id-testaccount-" + hashVolumeIDForTokenFile("other-volume") + "-" + podUID,
+	}
+	for _, path := range expected {
+		if err := os.WriteFile(path, []byte("token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range unrelated {
+		if err := os.WriteFile(filepath.Join(defaultAzureOAuthTokenDir, name), []byte("token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{target, target + string(os.PathSeparator)} {
+		files, err := getTokenFilesForTarget(volumeID, path)
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, expected, files)
+	}
+	for _, path := range expected {
+		assert.FileExists(t, path, "finding token files must not delete them")
+	}
+	files, err := getTokenFilesForTarget("missing-volume", target)
 	assert.NoError(t, err)
-	assert.Equal(t, tokenFilePathA, rotatedPath)
-	written, readErr = os.ReadFile(rotatedPath)
-	assert.NoError(t, readErr)
-	assert.Equal(t, "rotated-test-token", string(written))
+	assert.Empty(t, files)
+
+	for _, test := range []struct {
+		name        string
+		target      string
+		expectedErr string
+	}{
+		{name: "empty path", expectedErr: "unexpected CSI target path"},
+		{name: "relative path", target: filepath.Join("pods", podUID, "volumes", "kubernetes.io~csi", "volume", "mount"), expectedErr: "unexpected CSI target path"},
+		{name: "staging path", target: filepath.Join(root, "plugins", "kubernetes.io", "csi", "volume", "globalmount"), expectedErr: "unexpected CSI target path"},
+		{name: "wrong pod directory", target: strings.Replace(target, string(os.PathSeparator)+"pods"+string(os.PathSeparator), string(os.PathSeparator)+"other"+string(os.PathSeparator), 1), expectedErr: "unexpected CSI target path"},
+		{name: "wrong volumes directory", target: strings.Replace(target, "volumes", "other", 1), expectedErr: "unexpected CSI target path"},
+		{name: "wrong plugin", target: strings.Replace(target, "kubernetes.io~csi", "other", 1), expectedErr: "unexpected CSI target path"},
+		{name: "wrong mount directory", target: filepath.Join(filepath.Dir(target), "other"), expectedErr: "unexpected CSI target path"},
+		{name: "invalid pod UID", target: strings.Replace(target, podUID, "not-a-uuid", 1), expectedErr: "invalid Pod UID"},
+		{name: "noncanonical pod UID", target: strings.Replace(target, podUID, strings.ToUpper(podUID), 1), expectedErr: "invalid Pod UID"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			files, err := getTokenFilesForTarget(volumeID, test.target)
+			assert.ErrorContains(t, err, test.expectedErr)
+			assert.Empty(t, files)
+		})
+	}
+	t.Run("glob failure", func(t *testing.T) {
+		defaultAzureOAuthTokenDir = filepath.Join(t.TempDir(), "[")
+		files, err := getTokenFilesForTarget(volumeID, target)
+		assert.ErrorContains(t, err, "find workload identity token files")
+		assert.Empty(t, files)
+	})
 }
 
 func TestCreateDisk(t *testing.T) {
