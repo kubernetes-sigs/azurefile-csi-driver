@@ -1,1 +1,17 @@
 CVE-2024-3744
+
+# Temporary accepted AzCopy dependency risk; these vulnerabilities are not fixed.
+# /usr/local/bin/azcopy: Go 1.27.4 and golang.org/x/net v0.62.0;
+# eight reported finding rows represent the six unique CVE IDs below.
+# Await patched upstream AzCopy or a rebuild with patched dependencies.
+# Remove these exceptions when upgraded/rebuilt AzCopy passes a rescan
+# with these suppressions disabled. No expiration date is set.
+# Plain .trivyignore suppresses each ID scan-wide, not only for AzCopy.
+# Go 1.27 enables JSON v2 by default: AzCopy is NOT covered by the
+# driver Go 1.26/no-jsonv2 applicability rationale for CVE-2026-97050.
+CVE-2026-97044
+CVE-2026-97047
+CVE-2026-97048
+CVE-2026-97049
+CVE-2026-97050
+CVE-2026-97053
