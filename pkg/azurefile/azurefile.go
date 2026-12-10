@@ -137,6 +137,7 @@ const (
 	podNameField                      = "csi.storage.k8s.io/pod.name"
 	podNamespaceField                 = "csi.storage.k8s.io/pod.namespace"
 	serviceAccountTokenField          = "csi.storage.k8s.io/serviceAccount.tokens"
+	podUUIDField                      = "csi.storage.k8s.io/pod.uid"
 	clientIDField                     = "clientid"
 	tenantIDField                     = "tenantid"
 	mountOptionsField                 = "mountoptions"
@@ -238,6 +239,9 @@ const (
 	premiumv2  = "premiumv2"
 
 	MountTimeoutInSec = 90
+
+	// Having tokenfile Suffix in tokenfile name indicates credentials weren't set
+	tokenFileTemporarySuffix = ".tmp"
 )
 
 var (
@@ -896,7 +900,7 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 	var protocol, accountKey, secretName, pvcNamespace string
 	// getAccountKeyFromSecret indicates whether get account key only from k8s secret
 	var getAccountKeyFromSecret, getLatestAccountKey, mountWithManagedIdentity, mountWithOAuthToken, mountWithWIToken bool
-	var clientID, tenantID, tokenFilePath string
+	var clientID, tenantID, tokenFilePath, podUUID string
 	serviceAccountToken := getServiceAccountTokens(secrets, reqContext)
 
 	for k, v := range reqContext {
@@ -943,6 +947,8 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 			}
 		case tenantIDField:
 			tenantID = v
+		case podUUIDField:
+			podUUID = v
 		}
 	}
 
@@ -1006,9 +1012,12 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 		if err != nil {
 			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, fmt.Errorf("failed to parse service account token: %v", err)
 		}
-		// Use volume ID so concurrent mounts with same clientID and SA do not
-		// share a single token file.
+		// Use Pod UUID so concurrent mounts with same clientID and SA and same Namespace do not share a single token file.
 		tokenFileName := clientID + "-" + accountName + "-" + hashVolumeIDForTokenFile(volumeID)
+		// Note: Kube API-Server will generate different tokens for same clientID, Same SA, Same Namespace, Same Volume and for different Pods
+		if podUUID != "" {
+			tokenFileName += "-" + podUUID
+		}
 		if !isValidTokenFileName(tokenFileName) {
 			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, fmt.Errorf("invalid token file name(%s) generated for clientID(%s) and accountName(%s)", tokenFileName, clientID, accountName)
 		}
@@ -1017,12 +1026,12 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 		existingToken, readErr := os.ReadFile(tokenFilePath)
 		if readErr == nil && string(existingToken) == token {
 			klog.V(4).Infof("the token file(%s) already exists and the token value is the same, no need to rewrite the token file", tokenFilePath)
-			// An unchanged token file does not imply that authentication succeeded.
-			// Always return its path so the caller refreshes the credential cache,
-			// including when retrying a failed authentication for a static volume.
-			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, nil
+			// Having file exist without tmporary suffix and unchanged token file implies authentication succeeded.
+			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, "", nil
 		}
-		// write token to a file
+		// write token to a file with tmp suffix and post successfully setting the credential rename the tokenFileName
+		// Note: This is done to handle azfilesauthmanager set behavior, for each successful set kerberos cache grows ~6KB
+		tokenFilePath += tokenFileTemporarySuffix
 		if err := os.WriteFile(tokenFilePath, []byte(token), 0600); err != nil {
 			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, fmt.Errorf("failed to write azure oAuth token file(%s): %v", tokenFilePath, err)
 		}
@@ -1778,4 +1787,38 @@ func parseServiceAccountToken(tokenStr string) (string, error) {
 func hashVolumeIDForTokenFile(volumeID string) string {
 	sum := sha256.Sum256([]byte(volumeID))
 	return hex.EncodeToString(sum[:8])
+}
+
+func getTokenFilesForTarget(volumeID, targetPath string) ([]string, error) {
+	target := filepath.Clean(targetPath)
+	volumeDir := filepath.Dir(target)
+	pluginDir := filepath.Dir(volumeDir)
+	volumesDir := filepath.Dir(pluginDir)
+	podDir := filepath.Dir(volumesDir)
+
+	if !filepath.IsAbs(target) ||
+		filepath.Base(target) != "mount" ||
+		filepath.Base(pluginDir) != "kubernetes.io~csi" ||
+		filepath.Base(volumesDir) != "volumes" ||
+		filepath.Base(filepath.Dir(podDir)) != "pods" {
+		return nil, fmt.Errorf("unexpected CSI target path %q", targetPath)
+	}
+
+	podUID := filepath.Base(podDir)
+	id, err := uuid.Parse(podUID)
+	if err != nil || id.String() != podUID {
+		return nil, fmt.Errorf("invalid Pod UID in target path %q", targetPath)
+	}
+
+	suffix := "-" + hashVolumeIDForTokenFile(volumeID) + "-" + podUID
+	var files []string
+	for _, ending := range []string{"", tokenFileTemporarySuffix} {
+		pattern := filepath.Join(defaultAzureOAuthTokenDir, "*"+suffix+ending)
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("find workload identity token files: %w", err)
+		}
+		files = append(files, matches...)
+	}
+	return files, nil
 }
