@@ -314,6 +314,22 @@ func (d *Driver) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVo
 		return nil, status.Errorf(codes.Internal, "failed to unmount target %s: %v", targetPath, err)
 	}
 
+	// Remove the tokenfile directory if one exist for given volumeID and podUUID
+	if runtime.GOOS != "windows" {
+		// Get tokenfiles associated to volume and pod
+		tokenFilePaths, err := getTokenFilesForTarget(volumeID, targetPath)
+		if err != nil {
+			klog.Warningf("NodeUnpublishVolume: unable to find token files for the volume: %s error: %v", volumeID, err)
+		} else {
+			for _, tokenFile := range tokenFilePaths {
+				if rmErr := os.Remove(tokenFile); rmErr != nil && !os.IsNotExist(rmErr) {
+					klog.Warningf("NodeUnpublishVolume: unable to remove the token file: %s error: %v", tokenFile, rmErr)
+				}
+			}
+		}
+
+	}
+
 	if d.enableKataCCMount && d.isKataNode {
 		klog.V(2).Infof("NodeUnpublishVolume: remove direct volume mount info %s from %s", volumeID, targetPath)
 		// Remove deletes the direct volume path including all the files inside it.
@@ -579,6 +595,13 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 				// always set credential cache when token file is provided even mount does not happen
 				if out, err := setCredentialCache(krbHost, clientID, tenantID, tokenFilePath, "", d.getActiveDirectoryEndpoint(), d.getStorageResource()); err != nil {
 					return nil, status.Errorf(codes.Internal, "setCredentialCache failed for %s with error: %v, output: %s", krbHost, err, out)
+				}
+				// Rename the tokenFilePath if it contains tokenFileTemporarySuffix
+				if strings.HasSuffix(tokenFilePath, tokenFileTemporarySuffix) {
+					tokenFilePathWithoutSuffix := strings.TrimSuffix(tokenFilePath, tokenFileTemporarySuffix)
+					if err = os.Rename(tokenFilePath, tokenFilePathWithoutSuffix); err != nil {
+						return nil, status.Errorf(codes.Internal, "failed to rename tokenfilepath %s after successfully setting credential cache error: %v", tokenFilePath, err)
+					}
 				}
 			}
 		} else if mountWithOAuthToken && runtime.GOOS != "windows" {
@@ -849,13 +872,15 @@ func (d *Driver) NodeUnstageVolume(_ context.Context, req *csi.NodeUnstageVolume
 	// Best effort removal of any per-volume workload-identity token cache file
 	// written by GetAccountInfo for this volume.
 	if runtime.GOOS != "windows" {
-		tokenFileGlob := filepath.Join(defaultAzureOAuthTokenDir, "*-"+hashVolumeIDForTokenFile(volumeID))
-		if matches, globErr := filepath.Glob(tokenFileGlob); globErr != nil {
-			klog.Warningf("NodeUnstageVolume: failed to list token cache files for volume %s: %v", volumeID, globErr)
-		} else {
-			for _, tokenFile := range matches {
-				if rmErr := os.Remove(tokenFile); rmErr != nil && !os.IsNotExist(rmErr) {
-					klog.Warningf("NodeUnstageVolume: failed to remove token cache file %s for volume %s: %v", tokenFile, volumeID, rmErr)
+		tokenFileBaseGlob := filepath.Join(defaultAzureOAuthTokenDir, "*-"+hashVolumeIDForTokenFile(volumeID))
+		for _, tokenFileGlob := range []string{tokenFileBaseGlob, tokenFileBaseGlob + tokenFileTemporarySuffix, tokenFileBaseGlob + "-*"} {
+			if matches, globErr := filepath.Glob(tokenFileGlob); globErr != nil {
+				klog.Warningf("NodeUnstageVolume: failed to list token cache files for volume %s: %v", volumeID, globErr)
+			} else {
+				for _, tokenFile := range matches {
+					if rmErr := os.Remove(tokenFile); rmErr != nil && !os.IsNotExist(rmErr) {
+						klog.Warningf("NodeUnstageVolume: failed to remove token cache file %s for volume %s: %v", tokenFile, volumeID, rmErr)
+					}
 				}
 			}
 		}
