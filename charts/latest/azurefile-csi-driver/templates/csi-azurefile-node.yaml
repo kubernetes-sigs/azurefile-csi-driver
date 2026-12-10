@@ -174,8 +174,12 @@ spec:
           image: "{{ .Values.image.azurefile.repository }}:{{ .Values.image.azurefile.tag }}"
 {{- end }}
           imagePullPolicy: {{ .Values.image.azurefile.pullPolicy }}
-          command:
-            - "azfilesrefresh"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              touch /var/log/azfilesrefresh.log
+              ln -sf /dev/stdout /var/log/azfilesrefresh.log
+              exec azfilesrefresh
           securityContext:
             privileged: true
             capabilities:
