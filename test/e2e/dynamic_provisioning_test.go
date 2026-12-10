@@ -580,6 +580,8 @@ var _ = ginkgo.Describe("Dynamic Provisioning", func() {
 	})
 
 	ginkgo.It("should create a PremiumV2 volume and modify its IOPS and bandwidth via VolumeAttributesClass [file.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+		skipIfUsingInTreeVolumePlugin()
+
 		reclaimPolicy := v1.PersistentVolumeReclaimDelete
 		pods := []testsuites.PodDetails{
 			{
@@ -608,6 +610,8 @@ var _ = ginkgo.Describe("Dynamic Provisioning", func() {
 	})
 
 	ginkgo.It("should create a StandardV2 volume and modify its IOPS and bandwidth via VolumeAttributesClass [file.csi.azure.com]", func(ctx ginkgo.SpecContext) {
+		skipIfUsingInTreeVolumePlugin()
+
 		reclaimPolicy := v1.PersistentVolumeReclaimDelete
 		pods := []testsuites.PodDetails{
 			{
