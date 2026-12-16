@@ -1220,7 +1220,11 @@ func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 				}
 				path, err = getTokenFilePath(volumeID, reqContext)
 				assert.NoError(t, err)
-				assert.Empty(t, path, "a successfully authenticated unchanged JWT should skip credential setup")
+				if podUID == "" {
+					assert.Equal(t, finalPath, path, "without Pod UID, an existing file must not suppress authentication")
+				} else {
+					assert.Empty(t, path, "a successfully authenticated unchanged JWT should skip credential setup")
+				}
 				assert.NoFileExists(t, pendingPath)
 				assertContents(finalPath, tokenValue)
 
@@ -1237,7 +1241,11 @@ func TestGetAccountInfoWorkloadIdentityTokenFile(t *testing.T) {
 				}
 				path, err = getTokenFilePath(volumeID, reqContext)
 				assert.NoError(t, err)
-				assert.Empty(t, path)
+				if podUID == "" {
+					assert.Equal(t, finalPath, path, "without Pod UID, even a committed rotation must reauthenticate")
+				} else {
+					assert.Empty(t, path)
+				}
 				assert.NoFileExists(t, pendingPath)
 				assertContents(finalPath, "rotated-test-token")
 			})

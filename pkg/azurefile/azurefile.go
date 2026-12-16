@@ -1026,6 +1026,11 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 		existingToken, readErr := os.ReadFile(tokenFilePath)
 		if readErr == nil && string(existingToken) == token {
 			klog.V(4).Infof("the token file(%s) already exists and the token value is the same, no need to rewrite the token file", tokenFilePath)
+			if len(podUUID) == 0 {
+				// Retain old behavior which force to re-authenticate even if the token file exists and is unchanged.
+				klog.V(4).Infof("podUUID is empty, force re-authentication even if the token file exists and is unchanged")
+				return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, tokenFilePath, nil
+			}
 			// An unchanged token file without the temporary suffix implies authentication succeeded.
 			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, "", nil
 		}

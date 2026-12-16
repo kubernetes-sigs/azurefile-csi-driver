@@ -3198,6 +3198,70 @@ func TestNodePublishVolumeWorkloadIdentityAuthenticationRetry(t *testing.T) {
 	}
 }
 
+func TestNodePublishVolumeWorkloadIdentityLegacyTokenRetry(t *testing.T) {
+	skipIfTestingOnWindows(t)
+	for _, ephemeral := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ephemeral=%t", ephemeral), func(t *testing.T) {
+			succeed, authCalls := fakeCredentialCacheCommand(t)
+			originalTokenDir := defaultAzureOAuthTokenDir
+			defaultAzureOAuthTokenDir = t.TempDir()
+			t.Cleanup(func() { defaultAzureOAuthTokenDir = originalTokenDir })
+			d := NewFakeDriver()
+			fakeMounter := mount.NewFakeMounter(nil)
+			d.mounter = &mount.SafeFormatAndMount{Interface: fakeMounter}
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:         "rg#testaccount#testshare",
+				TargetPath:       filepath.Join(t.TempDir(), "target"),
+				VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
+				VolumeContext: map[string]string{
+					mountWithWITokenField:    "true",
+					mountPermissionsField:    "0755",
+					clientIDField:            "test-client-id",
+					tenantIDField:            "test-tenant-id",
+					storageAccountField:      "testaccount",
+					shareNameField:           "testshare",
+					ephemeralField:           fmt.Sprint(ephemeral),
+					serviceAccountTokenField: `{"api://AzureADTokenExchange":{"token":"legacy-token"}}`,
+				},
+			}
+			tokenPath := filepath.Join(defaultAzureOAuthTokenDir, "test-client-id-testaccount-"+hashVolumeIDForTokenFile(req.VolumeId))
+			// Pre-upgrade files could remain after failed credential setup.
+			if err := os.WriteFile(tokenPath, []byte("legacy-token"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for attempt := 1; attempt <= 2; attempt++ {
+				resp, err := d.NodePublishVolume(context.Background(), req)
+				assert.ErrorContains(t, err, "setCredentialCache failed")
+				assert.Equal(t, codes.Internal, status.Code(err))
+				assert.NotNil(t, resp)
+				assert.Equal(t, attempt, authCalls(), "a matching legacy file must not bypass authentication")
+				assert.Empty(t, fakeMounter.GetLog(), "failed authentication must prevent mounting")
+				data, readErr := os.ReadFile(tokenPath)
+				assert.NoError(t, readErr)
+				assert.Equal(t, "legacy-token", string(data))
+				assert.NoFileExists(t, tokenPath+tokenFileTemporarySuffix)
+			}
+			if err := os.WriteFile(succeed, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 3, authCalls())
+			if runtime.GOOS == "darwin" {
+				assert.NoError(t, fakeMounter.Mount("//testaccount.file.core.windows.net/testshare", req.TargetPath, cifs, nil))
+			}
+			mounted, err := d.ensureMountPoint(req.TargetPath, 0755, false, ephemeral)
+			assert.NoError(t, err)
+			assert.True(t, mounted)
+			fakeMounter.ResetLog()
+			_, err = d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 4, authCalls(), "requests without Pod UID must reauthenticate even after success")
+			assert.Empty(t, fakeMounter.GetLog(), "reauthentication must reuse the existing mount")
+		})
+	}
+}
+
 func TestNodeStageVolumeWorkloadIdentityTokenLock(t *testing.T) {
 	skipIfTestingOnWindows(t)
 	for _, podUID := range []string{"", "test-pod-uid"} {
