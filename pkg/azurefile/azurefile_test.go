@@ -2988,3 +2988,8 @@ func TestParseServiceAccountToken(t *testing.T) {
 		})
 	}
 }
+
+func TestAzcopyCopyOptionsPreserveInfo(t *testing.T) {
+	assert.Contains(t, azcopyCloneVolumeOptions, "--preserve-info=true")
+	assert.Contains(t, azcopySnapshotRestoreOptions, "--preserve-info=true")
+}
