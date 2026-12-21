@@ -596,13 +596,6 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 				if out, err := setCredentialCache(krbHost, clientID, tenantID, tokenFilePath, "", d.getActiveDirectoryEndpoint(), d.getStorageResource()); err != nil {
 					return nil, status.Errorf(codes.Internal, "setCredentialCache failed for %s with error: %v, output: %s", krbHost, err, out)
 				}
-				// Rename the tokenFilePath if it contains tokenFileTemporarySuffix
-				if strings.HasSuffix(tokenFilePath, tokenFileTemporarySuffix) {
-					tokenFilePathWithoutSuffix := strings.TrimSuffix(tokenFilePath, tokenFileTemporarySuffix)
-					if err = os.Rename(tokenFilePath, tokenFilePathWithoutSuffix); err != nil {
-						return nil, status.Errorf(codes.Internal, "failed to rename tokenfilepath %s after successfully setting credential cache error: %v", tokenFilePath, err)
-					}
-				}
 			}
 		} else if mountWithOAuthToken && runtime.GOOS != "windows" {
 			sensitiveMountOptions = []string{"sec=krb5,cruid=0,upcall_target=mount"}
@@ -729,6 +722,17 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 			}
 		}
 		klog.V(2).Infof("volume(%s) mount %s on %s succeeded", volumeID, source, cifsMountPath)
+	}
+
+	if mountWithWIToken && runtime.GOOS != "windows" {
+		// Rename the tokenFilePath if it contains tokenFileTemporarySuffix
+		if strings.HasSuffix(tokenFilePath, tokenFileTemporarySuffix) {
+			klog.V(4).Infof("Renaming token file %s to remove temporary suffix for volume %s", tokenFilePath, volumeID)
+			tokenFilePathWithoutSuffix := strings.TrimSuffix(tokenFilePath, tokenFileTemporarySuffix)
+			if err = os.Rename(tokenFilePath, tokenFilePathWithoutSuffix); err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to rename tokenfilepath %s after successfully setting credential cache error: %v", tokenFilePath, err)
+			}
+		}
 	}
 
 	// If runtime OS is not windows and protocol is not nfs, save mountInfo.json

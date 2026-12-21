@@ -3366,7 +3366,7 @@ func TestNodePublishVolumeWorkloadIdentityRenameRetry(t *testing.T) {
 			}
 			tokenPath := filepath.Join(defaultAzureOAuthTokenDir, "test-client-id-testaccount-"+hashVolumeIDForTokenFile(req.VolumeId)+"-test-pod-uid")
 			pendingPath := tokenPath + tokenFileTemporarySuffix
-			// A directory at the final path makes rename fail after authentication.
+			// A directory at the final path makes rename fail after mounting.
 			if err := os.Mkdir(tokenPath, 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -3375,7 +3375,14 @@ func TestNodePublishVolumeWorkloadIdentityRenameRetry(t *testing.T) {
 			assert.Equal(t, codes.Internal, status.Code(err))
 			assert.Equal(t, 1, authCalls())
 			assert.FileExists(t, pendingPath)
-			assert.Empty(t, fakeMounter.GetLog(), "rename failure must not mount the volume")
+			if runtime.GOOS == "darwin" {
+				assert.NoError(t, fakeMounter.Mount("//testaccount.file.core.windows.net/testshare", req.TargetPath, cifs, nil))
+			}
+			assert.NotEmpty(t, fakeMounter.GetLog(), "mounting must precede token commit")
+			mounted, err := d.ensureMountPoint(req.TargetPath, 0755, false, ephemeral)
+			assert.NoError(t, err)
+			assert.True(t, mounted, "rename failure must leave the successful mount intact")
+			fakeMounter.ResetLog()
 
 			if err := os.Remove(tokenPath); err != nil {
 				t.Fatal(err)
@@ -3387,6 +3394,91 @@ func TestNodePublishVolumeWorkloadIdentityRenameRetry(t *testing.T) {
 			token, err := os.ReadFile(tokenPath)
 			assert.NoError(t, err)
 			assert.Equal(t, "test-federated-token", string(token))
+			assert.Empty(t, fakeMounter.GetLog(), "retry must commit the token without remounting")
+		})
+	}
+}
+
+type workloadIdentityMountRetryMounter struct {
+	*mount.FakeMounter
+	mountErr error
+}
+
+func (m *workloadIdentityMountRetryMounter) MountSensitive(source, target, fsType string, options, sensitiveOptions []string) error {
+	if m.mountErr != nil {
+		return m.mountErr
+	}
+	return m.FakeMounter.MountSensitive(source, target, fsType, options, sensitiveOptions)
+}
+
+func TestNodePublishVolumeWorkloadIdentityMountRetry(t *testing.T) {
+	skipIfTestingOnWindows(t)
+	if runtime.GOOS == "darwin" {
+		t.Skip("SMBMount is a no-op on macOS")
+	}
+	for _, ephemeral := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ephemeral=%t", ephemeral), func(t *testing.T) {
+			succeed, authCalls := fakeCredentialCacheCommand(t)
+			if err := os.WriteFile(succeed, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			originalTokenDir := defaultAzureOAuthTokenDir
+			defaultAzureOAuthTokenDir = t.TempDir()
+			t.Cleanup(func() { defaultAzureOAuthTokenDir = originalTokenDir })
+			d := NewFakeDriver()
+			fakeMounter := &workloadIdentityMountRetryMounter{
+				FakeMounter: mount.NewFakeMounter(nil),
+				mountErr:    errors.New("test SMB authentication failed"),
+			}
+			d.mounter = &mount.SafeFormatAndMount{Interface: fakeMounter}
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:         "rg#testaccount#testshare",
+				TargetPath:       filepath.Join(t.TempDir(), "target"),
+				VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
+				VolumeContext: map[string]string{
+					mountWithWITokenField:    "true",
+					mountPermissionsField:    "0755",
+					clientIDField:            "test-client-id",
+					tenantIDField:            "test-tenant-id",
+					storageAccountField:      "testaccount",
+					shareNameField:           "testshare",
+					podUUIDField:             "test-pod-uid",
+					ephemeralField:           fmt.Sprint(ephemeral),
+					serviceAccountTokenField: `{"api://AzureADTokenExchange":{"token":"test-federated-token"}}`,
+				},
+			}
+			tokenPath := filepath.Join(defaultAzureOAuthTokenDir, "test-client-id-testaccount-"+hashVolumeIDForTokenFile(req.VolumeId)+"-test-pod-uid")
+			pendingPath := tokenPath + tokenFileTemporarySuffix
+			for attempt := 1; attempt <= 2; attempt++ {
+				_, err := d.NodePublishVolume(context.Background(), req)
+				assert.ErrorContains(t, err, "test SMB authentication failed")
+				assert.Equal(t, codes.Internal, status.Code(err))
+				assert.Equal(t, attempt, authCalls())
+				assert.NoFileExists(t, tokenPath, "successful credential setup alone must not commit the token")
+				token, err := os.ReadFile(pendingPath)
+				assert.NoError(t, err)
+				assert.Equal(t, "test-federated-token", string(token))
+				mounts, err := fakeMounter.List()
+				assert.NoError(t, err)
+				assert.Empty(t, mounts)
+			}
+			fakeMounter.mountErr = nil
+			_, err := d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 3, authCalls(), "mount retry must repeat credential setup")
+			assert.NoFileExists(t, pendingPath)
+			token, err := os.ReadFile(tokenPath)
+			assert.NoError(t, err)
+			assert.Equal(t, "test-federated-token", string(token))
+			mounts, err := fakeMounter.List()
+			assert.NoError(t, err)
+			assert.Len(t, mounts, 1)
+
+			fakeMounter.ResetLog()
+			_, err = d.NodePublishVolume(context.Background(), req)
+			assert.NoError(t, err)
+			assert.Equal(t, 3, authCalls(), "a committed token must deduplicate subsequent credential setup")
+			assert.Empty(t, fakeMounter.GetLog())
 		})
 	}
 }

@@ -1034,7 +1034,7 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 			// An unchanged token file without the temporary suffix implies authentication succeeded.
 			return rgName, accountName, accountKey, fileShareName, diskName, subsID, tenantID, "", nil
 		}
-		// write token to a file with tmp suffix and post successfully setting the credential rename the tokenFileName
+		// write token to a file with tmp suffix and post successful mount/already mounted rename the tokenFileName
 		// Note: This is done to handle azfilesauthmanager set behavior, for each successful set kerberos cache grows ~6KB
 		tokenFilePath += tokenFileTemporarySuffix
 		if err := os.WriteFile(tokenFilePath, []byte(token), 0600); err != nil {
