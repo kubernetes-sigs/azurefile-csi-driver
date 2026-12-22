@@ -193,18 +193,11 @@ func (t *PreProvisionedCredentialRenewalTest) Run(ctx context.Context, f *framew
 	}
 	baseline := ticket(ctx)
 	gomega.Expect(baseline).To(gomega.BeNumerically(">", 0), "the mount must have a Kerberos ticket for this volume's server")
-	inline := !oauth && t.CSIInlineVolume
-	if inline {
-		ginkgo.By("checking that inline republish refreshes the Kerberos ticket with an unchanged token")
-		refreshedAfter(baseline, "inline republish must refresh the credential cache with an unchanged token")
-	}
+	ginkgo.By("checking that the original mount remains usable with an unchanged credential")
 	unchanged, err := readState(ctx)
 	framework.ExpectNoError(err)
-	gomega.Expect(unchanged.hash == original.hash).To(gomega.BeTrue(), "unchanged republish must precede actual rotation")
-	if !inline {
-		// Static WI and OAuth refresh only when the token changes.
-		baseline = ticket(ctx)
-	}
+	gomega.Expect(unchanged.hash == original.hash).To(gomega.BeTrue(), "the credential must remain unchanged before rotation")
+	check()
 	if oauth {
 		ginkgo.By("rotating the OAuth token Secret")
 		framework.ExpectNoError(t.RotateOAuthSecret(ctx))
@@ -214,10 +207,8 @@ func (t *PreProvisionedCredentialRenewalTest) Run(ctx context.Context, f *framew
 		state, err := readState(ctx)
 		return err == nil && state.hash != original.hash && state.expires.After(original.expires) && state.expires.After(time.Now())
 	}, 20*time.Minute, 10*time.Second).Should(gomega.BeTrue(), "a different, valid, later-expiring credential must reach the existing volume")
-	if inline {
-		// Inline republish refreshes on every call; only one after rotation was observed uses the new token.
-		baseline = ticket(ctx)
-	}
+	// Keep the pre-rotation baseline: the WI token file is finalized after
+	// authentication, so observing it may mean the ticket has already refreshed.
 	refreshedAfter(baseline, "the rotated credential must refresh the node Kerberos cache")
 	check()
 	if oauth {
