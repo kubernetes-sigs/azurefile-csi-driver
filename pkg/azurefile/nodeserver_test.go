@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -2360,6 +2361,269 @@ func TestNodeUnstageVolume(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestGetKerberosMountServer(t *testing.T) {
+	stagingTargetPath := "/var/lib/kubelet/plugins/kubernetes.io/csi/pv/test/globalmount"
+	proxyTargetPath := filepath.Join(filepath.Dir(stagingTargetPath), proxyMount)
+	tests := []struct {
+		desc           string
+		mountPoints    []mount.MountPoint
+		expectedServer string
+	}{
+		{
+			desc: "managed identity mount",
+			mountPoints: []mount.MountPoint{{
+				Device: "//account.file.core.windows.net/share",
+				Path:   stagingTargetPath,
+				Type:   cifs,
+				Opts:   []string{"rw", "sec=krb5,cruid=0,upcall_target=mount"},
+			}},
+			expectedServer: "account.file.core.windows.net",
+		},
+		{
+			desc: "private endpoint VHD proxy mount",
+			mountPoints: []mount.MountPoint{{
+				Device: "//account.privatelink.file.core.windows.net/share/disk.vhd",
+				Path:   proxyTargetPath,
+				Type:   cifs,
+				Opts:   []string{"rw", "sec=krb5", "cruid=0"},
+			}},
+			expectedServer: "account.file.core.windows.net",
+		},
+		{
+			desc: "account key mount",
+			mountPoints: []mount.MountPoint{{
+				Device: "//account.file.core.windows.net/share",
+				Path:   stagingTargetPath,
+				Type:   cifs,
+				Opts:   []string{"rw", "username=account"},
+			}},
+		},
+		{
+			desc: "unrelated kerberos mount",
+			mountPoints: []mount.MountPoint{{
+				Device: "//account.file.core.windows.net/share",
+				Path:   "/other/path",
+				Type:   cifs,
+				Opts:   []string{"rw", "sec=krb5"},
+			}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.desc, func(t *testing.T) {
+			d := NewFakeDriver()
+			d.mounter = &mount.SafeFormatAndMount{
+				Interface: mount.NewFakeMounter(test.mountPoints),
+			}
+
+			server, err := d.getKerberosMountServer(stagingTargetPath)
+			assert.NoError(t, err)
+			assert.Equal(t, test.expectedServer, server)
+		})
+	}
+}
+
+type credentialCleanupMounter struct {
+	*mount.FakeMounter
+	failInspection bool
+	failRemaining  bool
+}
+
+type credentialLockCheckingMounter struct {
+	*mount.FakeMounter
+	locks *sync.Map
+}
+
+func (m *credentialLockCheckingMounter) MountSensitive(source, target, fsType string, options, sensitiveOptions []string) error {
+	server := strings.ToLower(getKerberosHost(getSMBMountServer(source)))
+	value, ok := m.locks.Load(server)
+	if !ok {
+		return fmt.Errorf("credential cache lock missing for %s", server)
+	}
+	lock := value.(*sync.Mutex)
+	if lock.TryLock() {
+		lock.Unlock()
+		return fmt.Errorf("credential cache is not protected during mount for %s", server)
+	}
+	return m.FakeMounter.MountSensitive(source, target, fsType, options, sensitiveOptions)
+}
+
+func (m *credentialCleanupMounter) Unmount(target string) error {
+	mounts, err := m.FakeMounter.List()
+	if err != nil {
+		return err
+	}
+	if err := m.FakeMounter.Unmount(target); err != nil {
+		return err
+	}
+	// FakeMounter.Unmount drops options from surviving mounts.
+	for i := range m.MountPoints {
+		for _, original := range mounts {
+			if m.MountPoints[i].Path == original.Path {
+				m.MountPoints[i].Opts = original.Opts
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (m *credentialCleanupMounter) List() ([]mount.MountPoint, error) {
+	if m.failInspection || (m.failRemaining && len(m.GetLog()) != 0) {
+		return nil, errors.New("mount inspection failed")
+	}
+	return m.FakeMounter.List()
+}
+
+func TestCredentialCleanupOnTeardown(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("tests Linux mount teardown")
+	}
+	const server = "account.file.core.windows.net"
+	const privateServer = "account.privatelink.file.core.windows.net"
+	for _, operation := range []string{"unpublish", "unstage"} {
+		for _, test := range []struct {
+			name           string
+			fsType         string
+			options        []string
+			otherServer    string
+			missing        bool
+			failInspection bool
+			failRemaining  bool
+			failClear      bool
+			failUnmount    bool
+			expectClear    bool
+		}{
+			{name: "last Kerberos mount", expectClear: true},
+			{name: "shared server", otherServer: server},
+			{name: "unrelated server", otherServer: "other.file.core.windows.net", expectClear: true},
+			{name: "account key mount", options: []string{"username=account"}},
+			{name: "NFS mount", fsType: nfs, options: []string{"sec=sys"}},
+			{name: "already unmounted", missing: true},
+			{name: "inspection failure", failInspection: true},
+			{name: "remaining mount inspection failure", failRemaining: true},
+			{name: "clear failure", failClear: true, expectClear: true},
+			{name: "unmount failure", failUnmount: true},
+		} {
+			t.Run(operation+"/"+test.name, func(t *testing.T) {
+				tempDir := t.TempDir()
+				target := filepath.Join(tempDir, "target")
+				if err := os.Mkdir(target, 0755); err != nil {
+					t.Fatal(err)
+				}
+				argsFile := filepath.Join(tempDir, "args")
+				script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$AZFILES_ARGS\"\n"
+				if test.failClear {
+					script += "exit 1\n"
+				}
+				if err := os.WriteFile(filepath.Join(tempDir, "azfilesauthmanager"), []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", tempDir)
+				t.Setenv("AZFILES_ARGS", argsFile)
+				fsType := test.fsType
+				if fsType == "" {
+					fsType = cifs
+				}
+				options := test.options
+				if options == nil {
+					options = []string{"rw", "sec=krb5,cruid=0"}
+				}
+				var mounts []mount.MountPoint
+				if !test.missing {
+					mounts = append(mounts, mount.MountPoint{
+						Device: "//" + privateServer + "/share",
+						Path:   target, Type: fsType, Opts: options,
+					})
+				}
+				if test.otherServer != "" {
+					mounts = append(mounts, mount.MountPoint{
+						Device: "//" + test.otherServer + "/other-share",
+						Path:   filepath.Join(tempDir, "other-target"), Type: cifs, Opts: []string{"sec=krb5"},
+					})
+				}
+				mounter := &credentialCleanupMounter{
+					FakeMounter:    mount.NewFakeMounter(mounts),
+					failInspection: test.failInspection, failRemaining: test.failRemaining,
+				}
+				if test.failUnmount {
+					mounter.UnmountFunc = func(string) error { return errors.New("unmount failed") }
+				}
+				d := NewFakeDriver()
+				d.mounter = &mount.SafeFormatAndMount{Interface: mounter}
+				d.oauthTokenSHAMap.Store(server, "hash")
+				d.oauthTokenSHAMap.Store(privateServer, "hash")
+				d.oauthTokenSHAMap.Store("unrelated.file.core.windows.net", "other-hash")
+				teardown := func(path string) error {
+					if operation == "unpublish" {
+						_, err := d.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{
+							VolumeId: "volume", TargetPath: path,
+						})
+						return err
+					}
+					_, err := d.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+						VolumeId: "volume", StagingTargetPath: path,
+					})
+					return err
+				}
+				err := teardown(target)
+				if test.failUnmount {
+					assert.ErrorContains(t, err, "unmount failed")
+				} else {
+					assert.NoError(t, err)
+				}
+				args, err := os.ReadFile(argsFile)
+				if test.expectClear {
+					assert.NoError(t, err)
+					assert.Equal(t, "clear\nhttps://"+server+"\n", string(args))
+				} else {
+					assert.True(t, os.IsNotExist(err), "credentials must not be cleared")
+				}
+				for _, key := range []string{server, privateServer} {
+					_, cached := d.oauthTokenSHAMap.Load(key)
+					assert.Equal(t, !test.expectClear || test.failClear, cached, "cache entry %s", key)
+				}
+				_, cached := d.oauthTokenSHAMap.Load("unrelated.file.core.windows.net")
+				assert.True(t, cached)
+				if test.otherServer == server {
+					otherTarget := filepath.Join(tempDir, "other-target")
+					if err := os.Mkdir(otherTarget, 0755); err != nil {
+						t.Fatal(err)
+					}
+					assert.NoError(t, teardown(otherTarget), "last shared mount must clear credentials")
+					lastArgs, err := os.ReadFile(argsFile)
+					assert.NoError(t, err)
+					assert.Equal(t, "clear\nhttps://"+server+"\n", string(lastArgs))
+					_, cached := d.oauthTokenSHAMap.Load(server)
+					assert.False(t, cached)
+				}
+				if test.expectClear && !test.failClear {
+					assert.NoError(t, teardown(target), "repeated teardown must succeed")
+					repeatedArgs, err := os.ReadFile(argsFile)
+					assert.NoError(t, err)
+					assert.Equal(t, string(args), string(repeatedArgs), "repeated teardown must not clear again")
+				}
+			})
+		}
+	}
+}
+
+func TestCredentialCacheLockCanonicalServer(t *testing.T) {
+	d := NewFakeDriver()
+	unlock := d.lockCredentialCache("ACCOUNT.privatelink.file.core.windows.net")
+	value, ok := d.credentialCacheLocks.Load("account.file.core.windows.net")
+	if !assert.True(t, ok) {
+		unlock()
+		return
+	}
+	lock := value.(*sync.Mutex)
+	assert.False(t, lock.TryLock(), "canonical server must be locked")
+	unlock()
+	if assert.True(t, lock.TryLock(), "unlock must release the server lock") {
+		lock.Unlock()
+	}
+}
+
 func TestNodeGetVolumeStats(t *testing.T) {
 	nonexistedPath := "/not/a/real/directory"
 	fakePath := "/tmp/fake-volume-path"
@@ -2954,7 +3218,9 @@ func TestNodePublishVolumeWorkloadIdentityAuthenticationRetry(t *testing.T) {
 			t.Cleanup(func() { defaultAzureOAuthTokenDir = originalTokenDir })
 			d := NewFakeDriver()
 			fakeMounter := mount.NewFakeMounter(nil)
-			d.mounter = &mount.SafeFormatAndMount{Interface: fakeMounter}
+			d.mounter = &mount.SafeFormatAndMount{Interface: &credentialLockCheckingMounter{
+				FakeMounter: fakeMounter, locks: &d.credentialCacheLocks,
+			}}
 			req := &csi.NodePublishVolumeRequest{
 				VolumeId:         "rg#testaccount#testshare",
 				TargetPath:       filepath.Join(t.TempDir(), "target"),
@@ -3011,6 +3277,22 @@ func TestNodePublishVolumeWorkloadIdentityAuthenticationRetry(t *testing.T) {
 			token, err := os.ReadFile(tokenPath)
 			assert.NoError(t, err)
 			assert.Equal(t, "rotated-federated-token", string(token))
+			if runtime.GOOS == "linux" {
+				_, err = d.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{
+					VolumeId: req.VolumeId, TargetPath: req.TargetPath,
+				})
+				assert.NoError(t, err)
+				assert.Equal(t, 6, authCalls(), "unpublish must clear the directly mounted WI credential")
+				_, err = os.Stat(tokenPath)
+				assert.NoError(t, err, "unpublish must leave per-volume token files for unstage")
+				_, err = d.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+					VolumeId: req.VolumeId, StagingTargetPath: filepath.Join(t.TempDir(), "staging"),
+				})
+				assert.NoError(t, err)
+				assert.Equal(t, 6, authCalls(), "unstage must not clear an already unpublished WI credential again")
+				_, err = os.Stat(tokenPath)
+				assert.True(t, os.IsNotExist(err), "unstage must remove per-volume token files")
+			}
 		})
 	}
 }
