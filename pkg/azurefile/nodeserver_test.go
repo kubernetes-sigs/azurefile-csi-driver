@@ -2552,6 +2552,43 @@ func TestNodeGetVolumeStats(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+type mountListRecorder struct {
+	fakeMounter
+	listCalls int
+}
+
+func (m *mountListRecorder) List() ([]mount.MountPoint, error) {
+	m.listCalls++
+	return m.fakeMounter.List()
+}
+
+func TestEnsureMountPointListFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not list mounts")
+	}
+	for _, tc := range []struct {
+		name, dir string
+		wantCalls int
+	}{
+		{"detected mount", "false_is_likely_target", 0},
+		{"missed bind mount", "bind", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), tc.dir)
+			if err := os.Mkdir(target, 0755); err != nil {
+				t.Fatal(err)
+			}
+			m := &mountListRecorder{}
+			m.MountPoints = []mount.MountPoint{{Path: target}}
+			d := &Driver{mounter: &mount.SafeFormatAndMount{Interface: m}}
+			mounted, err := d.ensureMountPoint(target, 0755, false, false)
+			assert.NoError(t, err)
+			assert.True(t, mounted)
+			assert.Equal(t, tc.wantCalls, m.listCalls)
+		})
+	}
+}
+
 func TestEnsureMountPoint(t *testing.T) {
 	errorTarget := "./error_is_likely_target"
 	alreadyExistTarget := "./false_is_likely_exist_target"
