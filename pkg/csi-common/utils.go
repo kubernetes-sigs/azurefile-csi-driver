@@ -146,25 +146,27 @@ func (s *stripSensitiveValue) String() string {
 func stripSensitiveValueByKey(req fmt.Stringer, key string) string {
 	var parsed map[string]interface{}
 
-	err := json.Unmarshal([]byte(req.String()), &parsed)
+	// Each String call sanitizes and serializes the entire CSI request.
+	sanitized := req.String()
+	err := json.Unmarshal([]byte(sanitized), &parsed)
 	if err != nil || parsed == nil {
-		return req.String()
+		return sanitized
 	}
 
 	volumeContext, ok := parsed["volume_context"].(map[string]interface{})
 	if !ok {
-		return req.String()
+		return sanitized
 	}
 
 	if _, ok := volumeContext[key]; !ok {
-		return req.String()
+		return sanitized
 	}
 
 	volumeContext[key] = "***stripped***"
 
 	b, err := json.Marshal(parsed)
 	if err != nil {
-		return req.String()
+		return sanitized
 	}
 
 	return string(b)
