@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
 	"github.com/onsi/ginkgo/v2"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/subnetclient/mock_subnetclient"
+	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 	azureconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
 )
@@ -324,6 +326,28 @@ var _ = ginkgo.Describe("AzureFile", func() {
 	ginkgo.AfterEach(func() {
 		ctrl.Finish()
 	})
+	ginkgo.It("reuses subnet IDs cached while waiting for the lock", func() {
+		miss := make(chan struct{})
+		cache, err := azcache.NewTimedCache(time.Minute, func(context.Context, string) (interface{}, error) {
+			close(miss)
+			return nil, nil
+		}, false)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		d.subnetCache = cache
+
+		// Finish the first provisioner only after the second misses the cache.
+		const key = "rgvnetsubnet"
+		d.subnetLockMap.LockEntry(key)
+		go func() {
+			<-miss
+			cache.Set(key, []string{"subnet-id"})
+			d.subnetLockMap.UnlockEntry(key)
+		}()
+		ids, err := d.updateSubnetServiceEndpoints(ctx, "rg", "vnet", "subnet")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(ids).To(gomega.Equal([]string{"subnet-id"}))
+	})
+
 	ginkgo.It("[fail] subnet name is nil", func() {
 		mockSubnetClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.Subnet{}, nil).Times(1)
 		_, err := d.updateSubnetServiceEndpoints(ctx, "", "", "subnetname")
