@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/subnetclient/mock_subnetclient"
+	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 	azureconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
 )
@@ -292,6 +293,45 @@ func createTestFile(path string) error {
 	defer f.Close()
 
 	return nil
+}
+
+type subnetCacheWithMiss struct {
+	azcache.Resource
+	miss chan string
+}
+
+func (c *subnetCacheWithMiss) Get(ctx context.Context, key string, readType azcache.AzureCacheReadType) (interface{}, error) {
+	value, err := c.Resource.Get(ctx, key, readType)
+	if value == nil && err == nil {
+		c.miss <- key
+	}
+	return value, err
+}
+
+func TestSubnetCacheFilledWhileWaiting(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	factory := mock_azclient.NewMockClientFactory(ctrl)
+	factory.EXPECT().GetSubnetClient().Return(mock_subnetclient.NewMockInterface(ctrl)).AnyTimes()
+	d := NewFakeDriver()
+	d.cloud.NetworkClientFactory = factory
+	d.cloud.Location = "centralus"
+	miss := make(chan string, 1)
+	d.subnetCache = &subnetCacheWithMiss{Resource: d.subnetCache, miss: miss}
+
+	// Simulate the first provisioner holding the lock during its Azure call.
+	const key = "rgvnetsubnet"
+	d.subnetLockMap.LockEntry(key)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ids, err := d.updateSubnetServiceEndpoints(t.Context(), "rg", "vnet", "subnet")
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"subnet-id"}, ids)
+	}()
+	assert.Equal(t, key, <-miss)
+	d.subnetCache.Set(key, []string{"subnet-id"})
+	d.subnetLockMap.UnlockEntry(key)
+	<-done
 }
 
 var _ = ginkgo.Describe("AzureFile", func() {
