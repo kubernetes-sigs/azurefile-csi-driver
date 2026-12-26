@@ -2563,30 +2563,23 @@ func (m *mountListRecorder) List() ([]mount.MountPoint, error) {
 }
 
 func TestEnsureMountPointListFallback(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows does not list mounts")
+	skipIfTestingOnWindows(t)
+	check := func(dir string, wantCalls int) {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), dir)
+		if err := os.Mkdir(target, 0755); err != nil {
+			t.Fatal(err)
+		}
+		m := &mountListRecorder{}
+		m.MountPoints = []mount.MountPoint{{Path: target}}
+		d := &Driver{mounter: &mount.SafeFormatAndMount{Interface: m}}
+		mounted, err := d.ensureMountPoint(target, 0755, false, false)
+		assert.NoError(t, err)
+		assert.True(t, mounted)
+		assert.Equal(t, wantCalls, m.listCalls)
 	}
-	for _, tc := range []struct {
-		name, dir string
-		wantCalls int
-	}{
-		{"detected mount", "false_is_likely_target", 0},
-		{"missed bind mount", "bind", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			target := filepath.Join(t.TempDir(), tc.dir)
-			if err := os.Mkdir(target, 0755); err != nil {
-				t.Fatal(err)
-			}
-			m := &mountListRecorder{}
-			m.MountPoints = []mount.MountPoint{{Path: target}}
-			d := &Driver{mounter: &mount.SafeFormatAndMount{Interface: m}}
-			mounted, err := d.ensureMountPoint(target, 0755, false, false)
-			assert.NoError(t, err)
-			assert.True(t, mounted)
-			assert.Equal(t, tc.wantCalls, m.listCalls)
-		})
-	}
+	check("false_is_likely_target", 0)
+	check("bind", 1)
 }
 
 func TestEnsureMountPoint(t *testing.T) {
