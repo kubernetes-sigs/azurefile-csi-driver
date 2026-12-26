@@ -2552,6 +2552,36 @@ func TestNodeGetVolumeStats(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+type mountListRecorder struct {
+	fakeMounter
+	listCalls int
+}
+
+func (m *mountListRecorder) List() ([]mount.MountPoint, error) {
+	m.listCalls++
+	return m.fakeMounter.List()
+}
+
+func TestEnsureMountPointListFallback(t *testing.T) {
+	skipIfTestingOnWindows(t)
+	check := func(dir string, wantCalls int) {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), dir)
+		if err := os.Mkdir(target, 0755); err != nil {
+			t.Fatal(err)
+		}
+		m := &mountListRecorder{}
+		m.MountPoints = []mount.MountPoint{{Path: target}}
+		d := &Driver{mounter: &mount.SafeFormatAndMount{Interface: m}}
+		mounted, err := d.ensureMountPoint(target, 0755, false, false)
+		assert.NoError(t, err)
+		assert.True(t, mounted)
+		assert.Equal(t, wantCalls, m.listCalls)
+	}
+	check("false_is_likely_target", 0)
+	check("bind", 1)
+}
+
 func TestEnsureMountPoint(t *testing.T) {
 	errorTarget := "./error_is_likely_target"
 	alreadyExistTarget := "./false_is_likely_exist_target"
