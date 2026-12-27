@@ -1009,7 +1009,7 @@ func (d *Driver) ensureMountPoint(target string, perm os.FileMode, shouldUnmount
 		}
 	}
 
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && (notMnt || err != nil) {
 		// Check all the mountpoints in case IsLikelyNotMountPoint
 		// cannot handle --bind mount
 		mountList, err := d.mounter.List()
