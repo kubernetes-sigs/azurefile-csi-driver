@@ -83,6 +83,31 @@ func TestParseEndpoint(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+type countingStringer struct {
+	value string
+	calls int
+}
+
+func (s *countingStringer) String() string {
+	s.calls++
+	return s.value
+}
+
+func TestStripSensitiveValueFormatsOnce(t *testing.T) {
+	for _, input := range []string{
+		`{"volume_id":"vol_1"}`,
+		`{"volume_context":{"shareName":"share"}}`,
+		`null`,
+		`invalid JSON`,
+	} {
+		req := &countingStringer{value: input}
+		logValue := StripSensitiveValue(req, "csi.storage.k8s.io/serviceAccount.tokens")
+		assert.Zero(t, req.calls)
+		assert.Equal(t, input, logValue.String())
+		assert.Equal(t, 1, req.calls)
+	}
+}
+
 func TestLogGRPC(t *testing.T) {
 	// SET UP
 	klog.InitFlags(nil)
