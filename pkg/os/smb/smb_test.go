@@ -20,7 +20,10 @@ limitations under the License.
 package smb
 
 import (
-	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	wmi "sigs.k8s.io/azurefile-csi-driver/pkg/os/wmi"
@@ -70,36 +73,60 @@ func TestGetSMBGlobalMappingStatusFromWMI(t *testing.T) {
 	}
 }
 
-func TestCheckForDuplicateSMBMounts(t *testing.T) {
+func TestGetShareRoot(t *testing.T) {
 	tests := []struct {
-		name           string
-		dir            string
-		mount          string
-		remoteServer   string
-		expectedResult bool
-		expectedError  error
+		name       string
+		remotePath string
+		want       string
+		wantErr    bool
 	}{
-		{
-			name:           "directory does not exist",
-			dir:            "non-existing-mount",
-			expectedResult: false,
-			expectedError:  fmt.Errorf("open non-existing-mount: The system cannot find the file specified."),
-		},
+		{name: "share root", remotePath: `\\server\share`, want: `\\server\share`},
+		{name: "trailing slash", remotePath: `\\server\share\`, want: `\\server\share`},
+		{name: "folder", remotePath: `\\server\share\folder`, want: `\\server\share`},
+		{name: "nested folder", remotePath: `\\server\share\a\b`, want: `\\server\share`},
+		{name: "forward slashes", remotePath: `//server/share/folder`, want: `\\server\share`},
+		{name: "case is preserved", remotePath: `\\Server\Share\Folder`, want: `\\Server\Share`},
+		{name: "server only", remotePath: `\\server`, wantErr: true},
+		{name: "local path", remotePath: `c:\var\lib\kubelet`, wantErr: true},
+		{name: "device path", remotePath: `\\?\c:\var`, wantErr: true},
+		{name: "empty", remotePath: "", wantErr: true},
 	}
 
-	for _, test := range tests {
-		result, err := CheckForDuplicateSMBMounts(test.dir, test.mount, test.remoteServer)
-		if result != test.expectedResult {
-			t.Errorf("Expected %v, got %v", test.expectedResult, result)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := GetShareRoot(tt.remotePath)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("GetShareRoot(%q) error = %v, wantErr %v", tt.remotePath, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("GetShareRoot(%q) = %q, want %q", tt.remotePath, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetRemotePathsFromLinks(t *testing.T) {
+	dir := t.TempDir()
+	notALink, missing := filepath.Join(dir, "dir"), filepath.Join(dir, "missing")
+	if err := os.Mkdir(notALink, 0755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetRemotePathsFromLinks([]string{notALink, missing}, "")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("GetRemotePathsFromLinks() = %v, %v, want no paths and no error", got, err)
+	}
+
+	excluded, other := filepath.Join(dir, "excluded"), filepath.Join(dir, "other")
+	for link, remotePath := range map[string]string{excluded: `\\server\share\a`, other: `\\server\share\b`} {
+		if err := os.Symlink(remotePath, link); err != nil {
+			t.Skipf("cannot create symlinks: %v", err)
 		}
-		if err == nil && test.expectedError != nil {
-			t.Errorf("Expected error %v, got nil", test.expectedError)
-		}
-		if err != nil && test.expectedError == nil {
-			t.Errorf("Expected nil, got %v", err)
-		}
-		if err != nil && test.expectedError != nil && err.Error() != test.expectedError.Error() {
-			t.Errorf("Expected error %v, got %v", test.expectedError, err)
-		}
+	}
+	got, err = GetRemotePathsFromLinks([]string{excluded, other, notALink, missing}, strings.ToUpper(excluded))
+	if err != nil {
+		t.Fatalf("GetRemotePathsFromLinks() returned error: %v", err)
+	}
+	if want := []string{`\\server\share\b`}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("GetRemotePathsFromLinks() = %v, want %v", got, want)
 	}
 }

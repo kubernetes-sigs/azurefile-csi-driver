@@ -34,8 +34,6 @@ import (
 	"sigs.k8s.io/azurefile-csi-driver/pkg/os/smb"
 )
 
-var driverGlobalMountPath = "C:\\var\\lib\\kubelet\\plugins\\kubernetes.io\\csi\\file.csi.azure.com"
-
 var _ CSIProxyMounter = &winMounter{}
 
 type winMounter struct {
@@ -92,7 +90,15 @@ func (mounter *winMounter) SMBMount(source, target, fsType string, mountOptions,
 		return fmt.Errorf("remote path is empty")
 	}
 
-	remotePathLockKey := getRemotePathLockKey(remotePath)
+	// Map the share root rather than the folder: Windows restores the global mappings after a node
+	// reboot, and from then on it rejects any new mapping to the same share with system error 1219
+	// (ERROR_SESSION_CREDENTIAL_CONFLICT). With one mapping per share, the restored one is reused.
+	shareRoot, err := smb.GetShareRoot(remotePath)
+	if err != nil {
+		return err
+	}
+
+	remotePathLockKey := getRemotePathLockKey(shareRoot)
 	mounter.remotePathLocks.LockKey(remotePathLockKey)
 	defer func() {
 		_ = mounter.remotePathLocks.UnlockKey(remotePathLockKey)
@@ -100,9 +106,10 @@ func (mounter *winMounter) SMBMount(source, target, fsType string, mountOptions,
 
 	username := mountOptions[0]
 	password := sensitiveMountOptions[0]
-	if err := mounter.ensureSMBGlobalMappingLocked(remotePath, username, password, func(path string) (bool, error) {
-		return filesystem.PathValid(context.Background(), path)
-	}); err != nil {
+	if err := mounter.ensureShareMappedLocked(remotePath, shareRoot, username, password, isPathValid); err != nil {
+		return err
+	}
+	if err := checkSubFolder(remotePath, shareRoot); err != nil {
 		return err
 	}
 
@@ -118,8 +125,45 @@ func (mounter *winMounter) SMBMount(source, target, fsType string, mountOptions,
 	return nil
 }
 
+func isPathValid(path string) (bool, error) {
+	return filesystem.PathValid(context.Background(), path)
+}
+
+// checkSubFolder makes sure that a remote path below the share root is an existing directory. Mapping the
+// share root succeeds even if the folder does not exist, and so does creating a symlink to it.
+func checkSubFolder(remotePath, shareRoot string) error {
+	if getRemotePathLockKey(remotePath) == getRemotePathLockKey(shareRoot) {
+		return nil
+	}
+	info, err := os.Stat(remotePath)
+	if err != nil {
+		return fmt.Errorf("remote path %s is not accessible: %w", remotePath, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("remote path %s is not a directory", remotePath)
+	}
+	return nil
+}
+
+// ensureShareMappedLocked maps the share root. Previous driver versions created one mapping per folder,
+// and if Windows restored them after a reboot it rejects the mapping of the share root. In that case the
+// mapping of the folder is used, if there is one, until the volumes of that share are unmounted.
+// The caller must already hold the per-share lock.
+func (mounter *winMounter) ensureShareMappedLocked(remotePath, shareRoot, username, password string, pathValidFn func(string) (bool, error)) error {
+	err := mounter.ensureSMBGlobalMappingLocked(shareRoot, username, password, pathValidFn)
+	if err == nil || getRemotePathLockKey(remotePath) == getRemotePathLockKey(shareRoot) {
+		return err
+	}
+	status, statusErr := mounter.smbAPI.GetSmbGlobalMappingStatus(remotePath)
+	if statusErr != nil || status == smb.SMBGlobalMappingStatusNotFound {
+		return err
+	}
+	klog.Warningf("could not map share root %s: %v, using the existing SMB global mapping of %s", shareRoot, err, remotePath)
+	return mounter.ensureSMBGlobalMappingLocked(remotePath, username, password, pathValidFn)
+}
+
 // ensureSMBGlobalMappingLocked reconciles the hostprocess SMB global mapping
-// state for a remote UNC path. The caller must already hold the per-remote-path
+// state for one remote path. The caller must already hold the per-share
 // lock through both mapping reconciliation and local symlink publication.
 func (mounter *winMounter) ensureSMBGlobalMappingLocked(remotePath, username, password string, pathValidFn func(string) (bool, error)) error {
 	mappingStatus, err := mounter.smbAPI.GetSmbGlobalMappingStatus(remotePath)
@@ -172,32 +216,155 @@ func (mounter *winMounter) Rmdir(path string) error {
 // Unmount - Removes the directory - equivalent to unmount on Linux.
 func (mounter *winMounter) Unmount(target string) error {
 	target = normalizeWindowsPath(target)
-	remoteServer, err := smb.GetRemoteServerFromTarget(target)
-	if err == nil {
-		remotePathLockKey := getRemotePathLockKey(remoteServer)
-		mounter.remotePathLocks.LockKey(remotePathLockKey)
-		defer func() {
-			_ = mounter.remotePathLocks.UnlockKey(remotePathLockKey)
-		}()
-
-		klog.V(2).Infof("remote server path: %s, local path: %s", remoteServer, target)
-		if hasDupSMBMount, err := smb.CheckForDuplicateSMBMounts(driverGlobalMountPath, target, remoteServer); err == nil {
-			if !hasDupSMBMount {
-				if err := mounter.smbAPI.RemoveSmbGlobalMapping(remoteServer); err != nil {
-					klog.Errorf("RemoveSmbGlobalMapping(%s) failed with %v", target, err)
-				}
-			} else {
-				klog.V(2).Infof("skip unmount as there are other SMB mounts on the same remote server %s", remoteServer)
-			}
-		} else {
-			klog.Errorf("CheckForDuplicateSMBMounts(%s, %s) failed with %v", target, remoteServer, err)
-		}
-	} else {
+	remotePath, err := smb.GetRemoteServerFromTarget(target)
+	if err != nil {
 		klog.Errorf("GetRemoteServerFromTarget(%s) failed with %v", target, err)
+		return mounter.Rmdir(target)
 	}
 
-	klog.V(2).Infof("Unmount: remote path: %s local path: %s", remoteServer, target)
+	klog.V(2).Infof("Unmount: remote path: %s local path: %s", remotePath, target)
+	shareRoot, err := smb.GetShareRoot(remotePath)
+	if err != nil {
+		klog.Errorf("GetShareRoot(%s) failed with %v", remotePath, err)
+		return mounter.Rmdir(target)
+	}
+
+	remotePathLockKey := getRemotePathLockKey(shareRoot)
+	mounter.remotePathLocks.LockKey(remotePathLockKey)
+	defer func() {
+		_ = mounter.remotePathLocks.UnlockKey(remotePathLockKey)
+	}()
+
+	// If in doubt, keep the mappings: removing one in use breaks the other pods of the node.
+	if inUse, err := getOtherRemotePaths(target); err != nil {
+		klog.Errorf("getOtherRemotePaths(%s) failed with %v, keep SMB global mappings of %s", target, err, shareRoot)
+	} else {
+		mounter.removeUnusedSMBGlobalMappingsLocked(remotePath, shareRoot, inUse)
+	}
 	return mounter.Rmdir(target)
+}
+
+// getOtherRemotePaths returns the remote paths mounted on the node, leaving out the one of target.
+func getOtherRemotePaths(target string) ([]string, error) {
+	kubeletDir, err := getKubeletDir(target)
+	if err != nil {
+		return nil, err
+	}
+	links, err := listVolumeLinks(kubeletDir)
+	if err != nil {
+		return nil, err
+	}
+	return smb.GetRemotePathsFromLinks(links, target)
+}
+
+// getKubeletDir returns the kubelet root directory, which is configurable, from a staging path, or from the
+// publish path of an inline volume:
+//
+//	<kubelet>\plugins\kubernetes.io\csi\<driver>\<volume>\globalmount
+//	<kubelet>\pods\<pod>\volumes\kubernetes.io~csi\<volume>\mount
+func getKubeletDir(target string) (string, error) {
+	const levels = 6
+	dir := filepath.Clean(target)
+	names := make([]string, levels)
+	for i := levels - 1; i >= 0; i-- {
+		names[i] = strings.ToLower(filepath.Base(dir))
+		dir = filepath.Dir(dir)
+	}
+	isStaging := names[0] == "plugins" && names[1] == "kubernetes.io" && names[2] == "csi" && names[5] == "globalmount"
+	isPublish := names[0] == "pods" && names[2] == "volumes" && names[3] == "kubernetes.io~csi" && names[5] == "mount"
+	if !isStaging && !isPublish {
+		return "", fmt.Errorf("%s is not a CSI staging or publish path", target)
+	}
+	return dir, nil
+}
+
+// listVolumeLinks returns the paths where a CSI driver may have created a symlink to a remote path: the
+// staging path of persistent volumes and the publish path of inline volumes, which are not staged.
+// All drivers are included since SMB global mappings are shared by the whole node.
+// filepath.Glob is not used because it ignores the directories that cannot be read.
+func listVolumeLinks(kubeletDir string) ([]string, error) {
+	var links []string
+	drivers, err := listSubDirs(filepath.Join(kubeletDir, "plugins", "kubernetes.io", "csi"))
+	if err != nil {
+		return nil, err
+	}
+	for _, driver := range drivers {
+		volumes, err := listSubDirs(driver)
+		if err != nil {
+			return nil, err
+		}
+		for _, volume := range volumes {
+			links = append(links, filepath.Join(volume, "globalmount"))
+		}
+	}
+
+	pods, err := listSubDirs(filepath.Join(kubeletDir, "pods"))
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range pods {
+		volumes, err := listSubDirs(filepath.Join(pod, "volumes", "kubernetes.io~csi"))
+		if err != nil {
+			return nil, err
+		}
+		for _, volume := range volumes {
+			links = append(links, filepath.Join(volume, "mount"))
+		}
+	}
+	return links, nil
+}
+
+// listSubDirs returns the paths of the directories in dir, or none if dir does not exist.
+func listSubDirs(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var subDirs []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			subDirs = append(subDirs, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return subDirs, nil
+}
+
+// removeUnusedSMBGlobalMappingsLocked removes the SMB global mappings of a remote path being unmounted
+// that are not needed by the remote paths still in use. The mapping of the share root is used by all
+// the folders of the share. The caller must already hold the per-share lock.
+func (mounter *winMounter) removeUnusedSMBGlobalMappingsLocked(remotePath, shareRoot string, inUse []string) {
+	remotePathKey, shareRootKey := getRemotePathLockKey(remotePath), getRemotePathLockKey(shareRoot)
+	remotePathInUse, shareInUse := false, false
+	for _, other := range inUse {
+		if getRemotePathLockKey(other) == remotePathKey {
+			remotePathInUse = true
+		}
+		if otherRoot, err := smb.GetShareRoot(other); err == nil && getRemotePathLockKey(otherRoot) == shareRootKey {
+			shareInUse = true
+		}
+	}
+
+	// Previous driver versions created one mapping per folder, clean it up if there is one.
+	if remotePathKey != shareRootKey && !remotePathInUse {
+		if status, err := mounter.smbAPI.GetSmbGlobalMappingStatus(remotePath); err != nil {
+			klog.Warningf("GetSmbGlobalMappingStatus(%s) failed with %v", remotePath, err)
+		} else if status != smb.SMBGlobalMappingStatusNotFound {
+			if err := mounter.smbAPI.RemoveSmbGlobalMapping(remotePath); err != nil {
+				klog.Errorf("RemoveSmbGlobalMapping(%s) failed with %v", remotePath, err)
+			}
+		}
+	}
+
+	if shareInUse {
+		klog.V(2).Infof("keep SMB global mapping as there are other SMB mounts on the same share %s", shareRoot)
+		return
+	}
+	if err := mounter.smbAPI.RemoveSmbGlobalMapping(shareRoot); err != nil {
+		klog.Errorf("RemoveSmbGlobalMapping(%s) failed with %v", shareRoot, err)
+	}
 }
 
 func (mounter *winMounter) List() ([]mount.MountPoint, error) {

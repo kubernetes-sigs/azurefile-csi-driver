@@ -113,35 +113,52 @@ func GetRemoteServerFromTarget(mount string) (string, error) {
 	return strings.TrimSpace(target), nil
 }
 
-// CheckForDuplicateSMBMounts checks if there is any other SMB mount exists on the same remote server
-func CheckForDuplicateSMBMounts(dir, mount, remoteServer string) (bool, error) {
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		return false, err
+// GetShareRoot returns the share root (\\server\share) of an SMB remote path, e.g.
+//
+//	\\server\share\folder  =>  \\server\share
+//	\\server\share         =>  \\server\share
+//
+// It returns an error if the path is not a UNC path with both a server and a share.
+func GetShareRoot(remotePath string) (string, error) {
+	path := strings.ReplaceAll(remotePath, "/", `\`)
+	if !strings.HasPrefix(path, `\\`) {
+		return "", fmt.Errorf("remote path (%s) is not a UNC path", remotePath)
 	}
+	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '\\' })
+	// "?" and "." are the prefixes of local device paths, not server names
+	if len(parts) < 2 || parts[0] == "?" || parts[0] == "." {
+		return "", fmt.Errorf("remote path (%s) is invalid", remotePath)
+	}
+	return `\\` + parts[0] + `\` + parts[1], nil
+}
 
-	for _, file := range files {
-		klog.V(6).Infof("checking file %s", file.Name())
-		if file.IsDir() {
-			globalMountPath := filepath.Join(dir, file.Name(), "globalmount")
-			if strings.EqualFold(filepath.Clean(globalMountPath), filepath.Clean(mount)) {
-				klog.V(2).Infof("skip current mount path %s", mount)
-			} else {
-				fileInfo, err := os.Lstat(globalMountPath)
-				// check if the file is a symlink, if yes, check if it is pointing to the same remote server
-				if err == nil && fileInfo.Mode()&os.ModeSymlink != 0 {
-					remoteServerPath, err := GetRemoteServerFromTarget(globalMountPath)
-					klog.V(2).Infof("checking remote server path %s on local path %s", remoteServerPath, globalMountPath)
-					if err == nil {
-						if remoteServerPath == remoteServer {
-							return true, nil
-						}
-					} else {
-						klog.Errorf("GetRemoteServerFromTarget(%s) failed with %v", globalMountPath, err)
-					}
-				}
-			}
+// GetRemotePathsFromLinks returns the targets of the given symlinks, leaving out the one of the excluded
+// link. Paths that do not exist or are not symlinks are ignored.
+func GetRemotePathsFromLinks(links []string, excludedLink string) ([]string, error) {
+	var remotePaths []string
+	for _, link := range links {
+		if strings.EqualFold(filepath.Clean(link), filepath.Clean(excludedLink)) {
+			continue
 		}
+		fileInfo, err := os.Lstat(link)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		if fileInfo.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		remotePath, err := os.Readlink(link)
+		if err != nil {
+			// it may have been unmounted in the meantime
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		remotePaths = append(remotePaths, remotePath)
 	}
-	return false, err
+	return remotePaths, nil
 }
