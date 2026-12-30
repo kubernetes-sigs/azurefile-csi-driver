@@ -22,8 +22,8 @@ DRIVER_NAME=${DRIVER_NAME:-file.csi.azure.com}
 if [ "${MIGRATE_K8S_REPO}" = "true" ]
 then
   # https://kubernetes.io/blog/2023/08/15/pkgs-k8s-io-introduction/#how-to-migrate
-  echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /" | tee /host/etc/apt/sources.list.d/kubernetes.list
-  $HOST_CMD curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key | $HOST_CMD gpg --dearmor --batch --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.35/deb/ /" | tee /host/etc/apt/sources.list.d/kubernetes.list
+  $HOST_CMD curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.35/deb/Release.key | $HOST_CMD gpg --dearmor --batch --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 fi
 
 
