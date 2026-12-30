@@ -159,11 +159,12 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 				VolumeContext:     context,
 				VolumeCapability:  volCap,
 				VolumeId:          volumeID,
+				Secrets:           req.GetSecrets(),
 			})
 			return &csi.NodePublishVolumeResponse{}, err
 		}
 
-		if getValueInMap(context, serviceAccountTokenField) != "" && shouldUseServiceAccountToken(context) {
+		if getServiceAccountTokens(req.GetSecrets(), context) != "" && shouldUseServiceAccountToken(context) {
 			if d.canSkipRepublishNodeStage(context, target) {
 				klog.V(2).Infof("NodePublishVolume: volume(%s) already mounted on %s with clientID auth, skipping NodeStageVolume (no time-bound credential to refresh)", volumeID, target)
 				return &csi.NodePublishVolumeResponse{}, nil
@@ -174,6 +175,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 				VolumeContext:     context,
 				VolumeCapability:  volCap,
 				VolumeId:          volumeID,
+				Secrets:           req.GetSecrets(),
 			})
 			return &csi.NodePublishVolumeResponse{}, err
 		}
@@ -359,7 +361,7 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	volumeID := req.GetVolumeId()
 	context := req.GetVolumeContext()
 
-	if getValueInMap(context, serviceAccountTokenField) == "" && shouldUseServiceAccountToken(context) {
+	if getServiceAccountTokens(req.GetSecrets(), context) == "" && shouldUseServiceAccountToken(context) {
 		klog.V(2).Infof("Skip NodeStageVolume for volume(%s) since clientID(%s) or mountWithWIToken(%s) is provided but service account token is empty", volumeID, getValueInMap(context, clientIDField), getValueInMap(context, mountWithWITokenField))
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
