@@ -98,6 +98,10 @@ $  csc controller delete-snapshot
 ```
 
 
+## How to test SMB mounts without a cluster
+
+See [SMB node tests](../test/smb/README.md).
+
 ## How to test CSI driver in a Kubernetes cluster
 
  - Build container image and push image to dockerhub
