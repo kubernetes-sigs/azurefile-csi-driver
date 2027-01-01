@@ -635,6 +635,7 @@ func validateVolumeIDSegment(field, value string) error {
 //
 //	capz-qjbped#f3d5809ad977d4606b8997d#pvc-061c8214-2330-4b3e-88d0-6ef8d84636bc###azurefile-6654#2025-09-05T07:51:41.0000000Z#46678f10-4bbb-447e-98e8-d2829589f2d8
 //	capz-qjbped#f3d5809ad977d4606b8997d#pvc-061c8214-2330-4b3e-88d0-6ef8d84636bc###azurefile-6654#46678f10-4bbb-447e-98e8-d2829589f2d8#2025-09-05T07:51:41.0000000Z
+//	rg#accountName#fileShareName##pvc-name#2025-09-05T07:51:41.0000000Z#46678f10-4bbb-447e-98e8-d2829589f2d8 (volume ID with 5 segments)
 //	#accountName#fileShareName#2025-09-05T07:51:41.0000000Z (in-tree migration format with 3 #)
 //	#accountName#fileShareName#2025-09-05T07:51:41.0000000Z#46678f10-4bbb-447e-98e8-d2829589f2d8 (in-tree migration format with subsID)
 //
@@ -661,6 +662,10 @@ func GetInfoFromSnapshotID(id string) (string, string, string, string, string, e
 					snapshotTime = segments[7]
 				}
 			}
+		} else if isValidSubscriptionID(segments[6]) {
+			// Volume ID with 5 segments: rg#account#share#diskName#uuid#snapshotTime#subsID
+			subsID = segments[6]
+			snapshotTime = segments[5]
 		}
 	} else {
 		// Short format (e.g. in-tree migration): [rg]#account#share#snapshotTime[#subsID]
