@@ -244,6 +244,15 @@ func (d *Driver) updateSubnetServiceEndpoints(ctx context.Context, vnetResourceG
 	d.subnetLockMap.LockEntry(lockKey)
 	defer d.subnetLockMap.UnlockEntry(lockKey)
 
+	// Another CreateVolume may have populated the cache while we waited.
+	cache, err = d.subnetCache.Get(ctx, lockKey, azcache.CacheReadTypeDefault)
+	if err != nil {
+		return nil, err
+	}
+	if cache != nil {
+		return cache.([]string), nil
+	}
+
 	var subnets []*armnetwork.Subnet
 	if subnetName != "" {
 		// list multiple subnets separated by comma
