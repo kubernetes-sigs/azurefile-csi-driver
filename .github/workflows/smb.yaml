@@ -1,0 +1,43 @@
+name: SMB Node Tests
+
+on:
+    pull_request: {}
+    push: {}
+
+permissions:
+  contents: read
+
+jobs:
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+
+    - name: Check out code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: go.mod
+
+    - name: Load the cifs module
+      run: |
+        # it is not always part of the default modules package of the runner
+        if ! sudo modprobe cifs; then
+          sudo apt-get update
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          sudo modprobe cifs
+        fi
+
+    - name: Run the tests
+      shell: pwsh
+      env:
+        TMPDIR: ${{ runner.temp }}
+      run: ./test/smb/run.ps1 -OS linux
+
+    - name: Print the plugin logs
+      if: failure()
+      run: sudo tail -n 1000 "$RUNNER_TEMP"/azsmb-*/plugin-*.log
